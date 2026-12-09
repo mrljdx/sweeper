@@ -1,56 +1,75 @@
 # Sweeper
 
-Sweeper 是基于 Rust、Rayon 和 [CPUI](https://cpui.io/) 的原生桌面清理工具。它按项目产物、AI 工具缓存和共享开发缓存分别扫描，让你复核候选文件、将勾选项移入系统回收站，并查看历次清理的数据。
+**English** · [简体中文](README.zh-CN.md)
 
-## 启动
+Sweeper is a Rust desktop app for finding disk space used by build artifacts, shared development caches, and AI coding tools. Pick a project folder or scan the caches on your machine, inspect usage down to individual files, and send selected items to the system Trash.
 
-在 macOS 上使用 Rust 1.89 或更新版本构建带有访达和 Dock 图标的应用。
+![Sweeper showing cache sizes and file counts by language, with separate totals for selectable and inspect-only items](docs/images/dev-caches-en.png)
+
+## What gets scanned
+
+| Source | Scope and examples |
+| --- | --- |
+| Projects | A project folder you choose, or a parent folder containing several projects. Sweeper uses project manifests to identify outputs such as Cargo and Maven `target/`, Node `node_modules/`, and Swift `.build/`. In Node projects, `build/` and `dist/` also need a matching ignore rule. |
+| Dev Caches | Known toolchain caches on the machine, grouped by language and sorted by measured disk usage. Drill into Java/JVM for Gradle and Maven, Python for pip and uv, or Rust for Cargo. Shared stores such as the Maven local repository and uv cache are available for inspection only. |
+| AI Caches | Local caches and temporary task outputs associated with Codex, Claude, Gemini, Cursor, Windsurf, and Antigravity. Sweeper checks tool-specific locations and system temporary directories. Candidates must match a tool rule and have been unchanged for at least 24 hours. |
+
+## Build and run locally
+
+Clone or download this repository and open a terminal in its root directory. Use a current stable Rust toolchain with Cargo. The locked CPUI dependency requires Rust 1.89 or newer. On macOS, install the Xcode Command Line Tools with `xcode-select --install` if you do not have them. [Install Rust](https://rustup.rs/)
+
+```sh
+# Launch the desktop app in development mode
+cargo run --locked
+
+# Build an optimized executable and run it (macOS or Linux)
+cargo build --release --locked
+./target/release/sweeper
+```
+
+To build a macOS app for Finder and the Dock, run the packaging script. It uses the bundled icon, builds the release binary, and signs the app locally with an ad hoc signature.
 
 ```sh
 bash scripts/package-macos.sh
 open target/release/Sweeper.app
 ```
 
-开发时也可以直接运行 `cargo run --release`。启动后，通过系统文件夹选择器、拖放或输入路径指定一个项目或包含多个项目的目录，然后点击「开始扫描」。也可以直接打开侧栏的 AI 或共享缓存分类，这两类扫描均可独立运行。
+The macOS bundle targets macOS 13 or newer. On Linux, the GUI needs a graphical session and moving items to Trash requires `gio trash`. The project supplies a packaging script for macOS. Windows has no cleanup backend.
 
-## 扫描范围
+## Review and recover files
 
-| 范围 | 识别规则 |
-| --- | --- |
-| 项目产物（默认） | 根据项目清单识别 Gradle、Maven、Cargo、Node、Swift、Python、CMake 和 Godot 的构建输出或依赖目录。对 Node 项目中名称含糊的 `build`、`dist`，还要检查项目的忽略规则。 |
-| AI 工具缓存（可选） | 自动检测 Codex、Claude、Gemini、Cursor、Windsurf 和 Antigravity 的本机安装、数据目录与可归属的任务输出，并按工具统计候选文件。 |
-| 开发缓存（可选） | 按语言和工具链计量已知缓存目录。Gradle 与 Maven 的共享依赖归入 JVM，Cargo 归入 Rust，pip 和 uv 归入 Python，Homebrew 等跨语言工具单列。 |
+1. In **Scan Center**, choose or drop a project folder and select **Start Scan**. To inspect machine-wide caches, open **Dev Caches** or **AI Caches** directly. Each starts its own scan.
+2. Open a language or AI tool to see matching entries. Inspect a directory to browse its children, check file counts and sizes, or copy a full path. Check the entries you want to clean up.
+3. Open **Review Queue** and confirm the selection. Sweeper rechecks each file or directory tree and skips entries that have changed. Restore items from the system Trash if needed. After cleanup, your next build may recompile outputs or download dependencies again.
 
-首次打开「AI 工具缓存」或「开发缓存」时，Sweeper 会自动扫描。如果已有扫描正在运行，当前页面会显示等待状态，完成后接着扫描。
+If a move to Trash fails on a supported backend, permanent deletion requires a separate confirmation. Sweeper verifies the entry and retries Trash first. **Activity** records measured bytes moved to Trash separately from changes in free disk space. Files in Trash still occupy space. On macOS, batch summaries are stored in `~/Library/Application Support/Sweeper/history/`. Individual file paths are visible in the current session.
 
-「开发缓存」先按磁盘占用列出语言、条目和文件数。打开一种语言即可按工具、名称或路径查找条目，查看缓存用途和占用。打开目录详情可逐层查看子目录与单个文件的占用，并复制当前路径。Maven 本地仓库、uv 共享缓存等可能含本地唯一制品或被环境引用的目录只供查看，单独统计可勾选的占用。
-
-「AI 工具缓存」可按工具进入候选清单，也可查看全部候选。切换工具会保留勾选。符合产品规则且至少 24 小时未修改的文件才会成为候选；没有候选时也能查看检测依据。「扫描中心」可以把项目、开发缓存和 AI 工具缓存合并到同一次扫描。
-
-「待清理」汇总从各来源勾选的内容，「操作记录」展示清理成效与批次。独立刷新一个来源会保留其他来源的结果和有效勾选。可以在「偏好设置」切换中英文、浅色或深色外观，以及侧栏显示方式。
-
-## 复核与恢复
-
-- 结果支持搜索、来源过滤、排序，以及按实际条目勾选。可以在详情中查看并复制完整路径。
-- 清理前会复核所选文件或整棵目录的元数据。扫描后消失、替换或检测到变动的条目会跳过，操作记录会保留路径与原因。
-- macOS 使用系统文件管理器移入废纸篓。有实际回收位置时，「本次明细」中的文件夹按钮可以在访达中定位该项。Linux 使用 `gio trash`，需要桌面环境提供该命令。
-- 回收失败的项目保留在清单中。只有单独确认永久删除后，Sweeper 才会对这些失败项重新复核、重试回收，并在回收仍失败时尝试删除。未支持的回收后端会报告错误。
-- 界面显示候选文件的估算占用。移入回收站后仍占用磁盘，实际释放量还取决于硬链接、共享数据块和系统快照。
-
-## 清理成效
-
-操作记录页按批次显示成功处理的条目数、文件数和累计占用。移入回收站的占用单独统计，永久删除的估算释放量按删除前的文件占用计算。批次还显示相关磁盘在操作前后的可用空间变化。系统和其他程序也可能在此期间写入数据，实测差值可能为零或负数。无法取得可靠读数时，界面会注明。
-
-macOS 将批次时间和汇总数字保存在 `~/Library/Application Support/Sweeper/history/`，重启后仍可查看。文件路径仅在本次运行的明细中展示。累计统计从新版本首次成功清理开始。
-
-## 只读命令行报告
+## Read-only command line
 
 ```sh
-# 只扫描当前目录
-cargo run --release -- --scan
+# Report project artifacts in the current directory
+cargo run --release --locked -- --scan
 
-# 扫描指定项目，并自动检测本机 AI 工具缓存与共享开发缓存
-cargo run --release -- --scan --workspace "/path/to/projects" --include-ai --include-global
+# Include AI and development caches when scanning a project directory
+cargo run --release --locked -- --scan --workspace "/path/to/projects" --include-ai --include-global
 ```
 
-`cargo test --locked` 运行隔离文件夹中的回归测试。
+Replace `/path/to/projects` with an existing directory. The CLI prints its report in Chinese and performs no cleanup. The desktop interface supports English and Simplified Chinese under **Preferences**.
+
+## Built with
+
+Sweeper uses Rust 2024. CPUI 0.1.4 renders the desktop interface on the CPU, Rayon parallelizes filesystem measurement, and `dirs` locates per-user directories. On macOS, the `objc2` bindings provide access to system APIs, including Finder’s Trash. Cargo resolves these dependencies using the committed lockfile. [CPUI](https://cpui.io/) · [Rayon](https://github.com/rayon-rs/rayon) · [Cargo.toml](Cargo.toml)
+
+## Contributing
+
+For a new cache rule, include the tool and platform, an example directory layout, and which files can be regenerated. Add a test using a temporary directory so the rule can be checked without touching a developer’s real cache. Use Conventional Commits for commit messages. [Scan rules and tests](src/scanner/) · [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+## License
+
+Sweeper is licensed under the [Apache License 2.0](LICENSE).
