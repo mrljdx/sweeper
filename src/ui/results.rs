@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use cpui::{Align, CursorIcon, IconName, Ui};
 
-use super::visual::empty;
-use super::{GREEN, INK, LINE, MUTED, PALE, SURFACE, SweeperApp, Tab};
+use super::i18n::Lang;
+use super::visual::{Palette, empty};
+use super::{SweeperApp, Tab};
 use crate::model::{
-    ArtifactEntry, ProjectReport, ScanSnapshot, format_bytes, format_date_ymd, format_days_ago,
+    ArtifactEntry, ProjectReport, ScanSnapshot, format_bytes, format_date_ymd,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -37,6 +38,12 @@ pub(super) struct BrowseState {
 }
 
 impl BrowseState {
+    pub(super) fn clear_scopes(&mut self) {
+        self.projects.scope.clear();
+        self.ai.scope.clear();
+        self.global.scope.clear();
+    }
+
     pub(super) fn reset_unavailable_filters(
         &mut self,
         category: crate::model::ScanCategory,
@@ -99,19 +106,21 @@ struct Item<'a> {
 }
 
 pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
+    let pal = app.palette();
+    let lang = app.prefs.lang;
     let Some(snap) = app.snapshot.as_ref() else {
         return;
     };
     let state = &mut app.browse;
     match app.tab {
         Tab::Projects => ui.key("project-browser", |ui| {
-            projects(ui, snap, state, &mut app.checked_paths);
+            projects(ui, pal, lang, snap, state, &mut app.checked_paths);
         }),
         Tab::Ai => ui.key("agent-browser", |ui| {
             let items = snap.ai_temps.iter().map(|item| Item {
                 name: &item.name,
                 path: &item.path,
-                source: item.tool.label(),
+                source: lang.ai_tool(item.tool),
                 category: &item.category,
                 icon: if item.is_dir {
                     IconName::Folder
@@ -124,6 +133,8 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
             });
             flat_list(
                 ui,
+                pal,
+                lang,
                 Tab::Ai,
                 items,
                 &mut state.ai,
@@ -132,11 +143,12 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
             );
         }),
         Tab::Global => ui.key("global-browser", |ui| {
+            let shared_label = lang.t("共享开发缓存", "Shared Dev Cache");
             let items = snap.global_caches.iter().map(|item| Item {
                 name: &item.name,
                 path: &item.path,
                 source: &item.ecosystem,
-                category: "共享开发缓存",
+                category: shared_label,
                 icon: IconName::Package,
                 bytes: item.size_bytes,
                 files: item.file_count,
@@ -144,6 +156,8 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
             });
             flat_list(
                 ui,
+                pal,
+                lang,
                 Tab::Global,
                 items,
                 &mut state.global,
@@ -154,50 +168,64 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
         _ => (),
     }
     if let Some(detail) = &mut state.detail {
-        ui.dialog("result-detail").title("条目详情").children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                ui.text(&detail.name)
-                    .w_fill()
-                    .font_semibold()
-                    .text_size(17)
-                    .text_color(INK);
-                ui.text(&detail.meta).w_fill().text_sm().text_color(MUTED);
-                ui.textarea(&mut detail.path)
-                    .read_only()
-                    .multiline(4)
-                    .aria_label("完整路径");
-                ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui
-                        .button(if detail.copied {
-                            "已复制"
-                        } else {
-                            "复制路径"
-                        })
-                        .icon(IconName::Copy)
-                        .outline()
-                        .clicked()
-                    {
-                        ui.copy_text(&detail.path);
-                        detail.copied = true;
-                    }
-                    if ui.button("完成").primary().clicked() {
-                        ui.close_dialog("result-detail");
-                    }
+        ui.dialog("result-detail")
+            .title(lang.t("条目详情", "Item Details"))
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.text(&detail.name)
+                        .w_fill()
+                        .font_semibold()
+                        .text_size(17)
+                        .text_color(pal.ink);
+                    ui.text(&detail.meta)
+                        .w_fill()
+                        .text_sm()
+                        .text_color(pal.muted);
+                    ui.textarea(&mut detail.path)
+                        .read_only()
+                        .multiline(4)
+                        .aria_label(lang.t("完整路径", "Full path"));
+                    ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                        if ui
+                            .button(if detail.copied {
+                                lang.t("已复制", "Copied")
+                            } else {
+                                lang.t("复制路径", "Copy Path")
+                            })
+                            .icon(IconName::Copy)
+                            .outline()
+                            .clicked()
+                        {
+                            ui.copy_text(&detail.path);
+                            detail.copied = true;
+                        }
+                        if ui.button(lang.t("完成", "Done")).primary().clicked() {
+                            ui.close_dialog("result-detail");
+                        }
+                    });
                 });
             });
-        });
     }
 }
 
-const AGE_SORTS: &[(Order, &str)] = &[
-    (Order::Largest, "占用最大"),
-    (Order::Oldest, "最久未更新"),
-    (Order::Newest, "最近更新"),
-];
-const NAME_SORTS: &[(Order, &str)] = &[(Order::Largest, "占用最大"), (Order::Name, "按名称")];
+fn age_sorts(lang: Lang) -> [(Order, &'static str); 3] {
+    [
+        (Order::Largest, lang.t("占用最大", "Largest First")),
+        (Order::Oldest, lang.t("最久未更新", "Oldest First")),
+        (Order::Newest, lang.t("最近更新", "Newest First")),
+    ]
+}
+
+fn name_sorts(lang: Lang) -> [(Order, &'static str); 2] {
+    [
+        (Order::Largest, lang.t("占用最大", "Largest First")),
+        (Order::Name, lang.t("按名称", "By Name")),
+    ]
+}
 
 fn controls<'a>(
     ui: &mut Ui<'_>,
+    lang: Lang,
     filter: &mut Filter,
     prompt: &str,
     all: &str,
@@ -216,7 +244,7 @@ fn controls<'a>(
     ui.row()
         .gap(8)
         .w_fill()
-        .when(width < 420.0, |row| row.flex_wrap())
+        .when(width < 460.0, |row| row.flex_wrap())
         .children(|ui| {
             changed |= ui
                 .text_input(&mut filter.query)
@@ -227,13 +255,13 @@ fn controls<'a>(
                 .changed();
             changed |= ui
                 .select(&mut filter.scope, &options)
-                .w(112)
+                .w(if lang.is_en() { 142 } else { 118 })
                 .aria_label(all)
                 .changed();
             changed |= ui
                 .select(&mut filter.order, orders)
-                .w(116)
-                .aria_label("排序")
+                .w(if lang.is_en() { 136 } else { 120 })
+                .aria_label(lang.t("排序", "Sort"))
                 .changed();
         });
     changed
@@ -243,16 +271,17 @@ fn contains(text: &str, needle: &str) -> bool {
     needle.is_empty() || text.to_lowercase().contains(needle)
 }
 
-fn project_groups<'a>(snap: &'a ScanSnapshot, filter: &Filter) -> Vec<Group<'a>> {
+fn project_groups<'a>(snap: &'a ScanSnapshot, lang: Lang, filter: &Filter) -> Vec<Group<'a>> {
     let needle = filter.query.trim().to_lowercase();
     let mut groups = Vec::new();
     for project in &snap.projects {
-        if !filter.scope.is_empty() && filter.scope != project.lang.label() {
+        let lang_label = lang.project_lang(project.lang);
+        if !filter.scope.is_empty() && filter.scope != lang_label {
             continue;
         }
         let all = needle.is_empty()
             || contains(&project.root_path.to_string_lossy(), &needle)
-            || contains(project.lang.label(), &needle);
+            || contains(lang_label, &needle);
         let matches: Vec<_> = project
             .artifacts
             .iter()
@@ -287,6 +316,8 @@ fn project_groups<'a>(snap: &'a ScanSnapshot, filter: &Filter) -> Vec<Group<'a>>
 
 fn projects(
     ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
     snap: &ScanSnapshot,
     state: &mut BrowseState,
     checked: &mut HashSet<PathBuf>,
@@ -294,21 +325,27 @@ fn projects(
     if snap.projects.is_empty() {
         empty(
             ui,
+            pal,
             IconName::Folders,
-            "未发现项目产物",
-            "可以更换扫描目录，或在构建项目后重新扫描。",
+            lang.t("未发现项目产物", "No Build Artifacts Found"),
+            lang.t(
+                "可以更换扫描目录，或在构建项目后重新扫描。",
+                "Try choosing another workspace folder or rescanning after a build.",
+            ),
         );
         return;
     }
+    let sorts = age_sorts(lang);
     let changed = controls(
         ui,
+        lang,
         &mut state.projects,
-        "搜索项目或产物路径",
-        "全部语言",
-        snap.projects.iter().map(|p| p.lang.label()),
-        AGE_SORTS,
+        lang.t("搜索项目或产物路径", "Filter projects or paths"),
+        lang.t("全部语言", "All Languages"),
+        snap.projects.iter().map(|p| lang.project_lang(p.lang)),
+        &sorts,
     );
-    let groups = project_groups(snap, &state.projects);
+    let groups = project_groups(snap, lang, &state.projects);
     if !state.initialized {
         if let Some(first) = groups.first() {
             state.expanded.insert(first.project.root_path.clone());
@@ -323,9 +360,9 @@ fn projects(
     let count: usize = groups.iter().map(|g| g.matches.len()).sum();
     let mut reset = false;
     ui.column()
-        .border(1, LINE)
+        .border(1, pal.line)
         .rounded(12)
-        .bg(SURFACE)
+        .bg(pal.surface)
         .overflow_hidden()
         .fill()
         .children(|ui| {
@@ -336,28 +373,42 @@ fn projects(
                 .w_fill()
                 .items_center()
                 .children(|ui| {
-                    ui.text(format_args!("{} 个项目", groups.len()))
+                    let proj_label = if lang.is_en() {
+                        format!("{} projects", groups.len())
+                    } else {
+                        format!("{} 个项目", groups.len())
+                    };
+                    let art_label = if lang.is_en() {
+                        format!("{count} artifacts")
+                    } else {
+                        format!("共 {count} 项产物")
+                    };
+                    ui.text(proj_label)
                         .font_semibold()
                         .text_size(13)
-                        .text_color(INK);
-                    ui.text(format_args!("共 {count} 项产物"))
-                        .text_size(12)
-                        .text_color(MUTED);
+                        .text_color(pal.ink);
+                    ui.text(art_label).text_size(12).text_color(pal.muted);
                     ui.spacer();
                     let more = ui
-                        .button("批量操作")
+                        .button(lang.t("批量操作", "Actions"))
                         .small()
                         .ghost()
                         .icon_end(IconName::ChevronDown)
                         .disabled(groups.is_empty())
                         .response();
                     ui.dropdown_menu(&more).children(|ui| {
-                        if ui.menu_item("展开所有匹配项目").clicked() {
+                        if ui
+                            .menu_item(lang.t("展开所有匹配项目", "Expand All Matching"))
+                            .clicked()
+                        {
                             state
                                 .expanded
                                 .extend(groups.iter().map(|g| g.project.root_path.clone()));
                         }
-                        if ui.menu_item("折叠所有匹配项目").clicked() {
+                        if ui
+                            .menu_item(lang.t("折叠所有匹配项目", "Collapse All"))
+                            .clicked()
+                        {
                             for g in &groups {
                                 state.expanded.remove(&g.project.root_path);
                             }
@@ -370,7 +421,10 @@ fn projects(
                             .clone()
                             .all(|g| g.matches.iter().all(|a| checked.contains(&a.path)));
                         if ui
-                            .menu_item("勾选闲置满 14 天的匹配产物")
+                            .menu_item(lang.t(
+                                "勾选闲置满 14 天的匹配产物",
+                                "Select Idle Items (14+ Days)",
+                            ))
                             .disabled(disabled)
                             .clicked()
                         {
@@ -382,7 +436,7 @@ fn projects(
                 });
             ui.separator();
             if groups.is_empty() {
-                filtered_empty(ui, &mut reset);
+                filtered_empty(ui, pal, lang, &mut reset);
                 return;
             }
             let mut rows = Vec::new();
@@ -401,7 +455,7 @@ fn projects(
                     let item = Item {
                         name: &a.relative_label,
                         path: &a.path,
-                        source: project.lang.label(),
+                        source: lang.project_lang(project.lang),
                         category: &project.name,
                         icon: IconName::Folder,
                         bytes: a.size_bytes,
@@ -409,11 +463,11 @@ fn projects(
                         age: None,
                     };
                     ui.key(&a.path, |ui| {
-                        item_row(ui, &item, true, checked, &mut state.detail)
+                        item_row(ui, pal, lang, &item, true, checked, &mut state.detail)
                     });
                 } else {
                     ui.key(&project.root_path, |ui| {
-                        group_row(ui, group, &mut state.expanded, checked)
+                        group_row(ui, pal, lang, group, &mut state.expanded, checked)
                     });
                 }
             });
@@ -428,6 +482,8 @@ fn projects(
 
 fn group_row(
     ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
     group: &Group<'_>,
     expanded: &mut HashSet<PathBuf>,
     checked: &mut HashSet<PathBuf>,
@@ -446,21 +502,29 @@ fn group_row(
             .px(12)
             .h_fill()
             .w_fill()
-            .gap(5)
+            .gap(6)
             .items_center()
-            .bg(if selected > 0 { PALE } else { SURFACE })
+            .bg(if selected > 0 {
+                pal.accent_tint
+            } else {
+                pal.surface
+            })
             .children(|ui| {
                 if ui
                     .checkbox(&mut all, "")
                     .indeterminate(selected > 0 && selected < count)
-                    .aria_label(format_args!("选择 {} 的 {count} 项匹配产物", project.name))
+                    .aria_label(&project.name)
                     .changed()
                 {
                     for a in &group.matches {
                         set_checked(checked, &a.path, all);
                     }
                 }
-                let label = if open { "折叠项目" } else { "展开项目" };
+                let label = if open {
+                    lang.t("折叠项目", "Collapse")
+                } else {
+                    lang.t("展开项目", "Expand")
+                };
                 let toggle = ui
                     .button(label)
                     .small()
@@ -471,7 +535,7 @@ fn group_row(
                         IconName::ChevronRight
                     })
                     .icon_only()
-                    .aria_label(format_args!("{label} {}", project.name))
+                    .aria_label(label)
                     .tooltip(label)
                     .clicked();
                 let (_, body) = ui
@@ -483,7 +547,7 @@ fn group_row(
                         ui.row()
                             .size(32, 32)
                             .rounded(8)
-                            .bg(PALE)
+                            .bg(pal.accent_tint)
                             .center()
                             .children(|ui| {
                                 ui.icon(if open {
@@ -492,34 +556,39 @@ fn group_row(
                                     IconName::Folder
                                 })
                                 .size(17)
-                                .text_color(GREEN);
+                                .text_color(pal.accent);
                             });
                         ui.column().w_fill().gap(3).children(|ui| {
                             ui.text(&project.name)
                                 .font_semibold()
-                                .text_color(INK)
+                                .text_color(pal.ink)
                                 .w_fill()
                                 .truncate();
-                            ui.text(format_args!(
-                                "{}  ·  {} 项产物",
-                                project.lang.label(),
-                                count
-                            ))
-                            .text_size(12)
-                            .text_color(MUTED)
-                            .w_fill()
-                            .truncate()
-                            .tooltip(project.root_path.display());
+                            let sub = if lang.is_en() {
+                                format!(
+                                    "{}  ·  {}",
+                                    lang.project_lang(project.lang),
+                                    lang.count_items(count)
+                                )
+                            } else {
+                                format!("{}  ·  {} 项产物", lang.project_lang(project.lang), count)
+                            };
+                            ui.text(sub)
+                                .text_size(12)
+                                .text_color(pal.muted)
+                                .w_fill()
+                                .truncate()
+                                .tooltip(project.root_path.display());
                         });
-                        ui.column().w(112).gap(3).items_end().children(|ui| {
-                            value(ui, group.bytes);
+                        ui.column().w(116).gap(3).items_end().children(|ui| {
+                            value(ui, pal, group.bytes);
                             let age = project
                                 .last_modified
-                                .map(|_| format_days_ago(project.days_since_modified))
-                                .unwrap_or_else(|| "日期未知".into());
+                                .map(|_| lang.days_ago(project.days_since_modified))
+                                .unwrap_or_else(|| lang.t("日期未知", "Unknown").into());
                             ui.text(age)
                                 .text_size(12)
-                                .text_color(MUTED)
+                                .text_color(pal.muted)
                                 .tooltip(format_date_ymd(project.last_modified));
                         });
                     });
@@ -534,8 +603,11 @@ fn group_row(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flat_list<'a>(
     ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
     tab: Tab,
     items: impl Iterator<Item = Item<'a>>,
     filter: &mut Filter,
@@ -548,27 +620,42 @@ fn flat_list<'a>(
         if ai {
             empty(
                 ui,
+                pal,
                 IconName::Terminal,
-                "未发现 AI 临时文件",
-                "可调整 AI 扫描范围或指定任务专用临时目录。",
+                lang.t("未发现 AI 临时文件", "No AI Temp Files Found"),
+                lang.t(
+                    "可调整 AI 扫描范围或指定任务专用临时目录。",
+                    "Adjust AI scan scope or pick a custom task temp folder.",
+                ),
             );
         } else {
             empty(
                 ui,
+                pal,
                 IconName::Package,
-                "未发现开发缓存",
-                "可在扫描设置中检查共享开发缓存的扫描范围。",
+                lang.t("未发现开发缓存", "No Dev Caches Found"),
+                lang.t(
+                    "可在扫描设置中检查共享开发缓存的扫描范围。",
+                    "Check shared dev cache settings in Scan Setup.",
+                ),
             );
         }
         return;
     }
+    let a_sorts = age_sorts(lang);
+    let n_sorts = name_sorts(lang);
     let changed = controls(
         ui,
+        lang,
         filter,
-        "搜索名称或路径",
-        if ai { "全部工具" } else { "全部生态" },
+        lang.t("搜索名称或路径", "Filter by name or path"),
+        if ai {
+            lang.t("全部工具", "All Tools")
+        } else {
+            lang.t("全部生态", "All Ecosystems")
+        },
         items.iter().map(|a| a.source),
-        if ai { AGE_SORTS } else { NAME_SORTS },
+        if ai { &a_sorts } else { &n_sorts },
     );
     let needle = filter.query.trim().to_lowercase();
     items.retain(|item| {
@@ -590,9 +677,9 @@ fn flat_list<'a>(
     });
     let mut reset = false;
     ui.column()
-        .border(1, LINE)
+        .border(1, pal.line)
         .rounded(12)
-        .bg(SURFACE)
+        .bg(pal.surface)
         .overflow_hidden()
         .fill()
         .children(|ui| {
@@ -611,8 +698,8 @@ fn flat_list<'a>(
                     if ui
                         .checkbox(&mut all, "")
                         .indeterminate(n > 0 && n < items.len())
-                        .aria_label("选择全部匹配条目")
-                        .tooltip("选择全部匹配条目")
+                        .aria_label(lang.t("选择全部匹配条目", "Select all matching items"))
+                        .tooltip(lang.t("选择全部匹配条目", "Select all matching items"))
                         .disabled(items.is_empty())
                         .changed()
                     {
@@ -620,18 +707,18 @@ fn flat_list<'a>(
                             set_checked(checked, item.path, all);
                         }
                     }
-                    ui.text(format_args!("{} 个条目", items.len()))
+                    ui.text(lang.count_items(items.len()))
                         .font_semibold()
                         .text_size(13)
-                        .text_color(INK);
+                        .text_color(pal.ink);
                     ui.spacer();
                     ui.text(format_bytes(items.iter().map(|a| a.bytes).sum()))
-                        .text_color(MUTED)
+                        .text_color(pal.muted)
                         .text_size(12);
                 });
             ui.separator();
             if items.is_empty() {
-                filtered_empty(ui, &mut reset);
+                filtered_empty(ui, pal, lang, &mut reset);
                 return;
             }
             let list = ui
@@ -640,7 +727,9 @@ fn flat_list<'a>(
                 .row_height(64)
                 .show(|ui, index| {
                     let item = &items[index];
-                    ui.key(item.path, |ui| item_row(ui, item, false, checked, detail));
+                    ui.key(item.path, |ui| {
+                        item_row(ui, pal, lang, item, false, checked, detail)
+                    });
                 });
             if changed {
                 ui.scroll_to_row(&list, 0);
@@ -653,6 +742,8 @@ fn flat_list<'a>(
 
 fn item_row(
     ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
     item: &Item<'_>,
     nested: bool,
     checked: &mut HashSet<PathBuf>,
@@ -668,20 +759,24 @@ fn item_row(
             .pr(12)
             .gap(8)
             .items_center()
-            .bg(if selected { PALE } else { SURFACE })
+            .bg(if selected {
+                pal.accent_tint
+            } else {
+                pal.surface
+            })
             .children_with_response(|ui| {
                 if ui
                     .checkbox(&mut selected, "")
-                    .aria_label(format_args!("选择 {}", item.path.display()))
+                    .aria_label(item.name)
                     .changed()
                 {
                     set_checked(checked, item.path, selected);
                 }
-                ui.icon(item.icon).size(16).text_color(MUTED);
+                ui.icon(item.icon).size(16).text_color(pal.muted);
                 ui.column().w_fill().gap(3).children(|ui| {
                     ui.text(item.name)
                         .font_medium()
-                        .text_color(INK)
+                        .text_color(pal.ink)
                         .w_fill()
                         .truncate();
                     let subtitle = if nested {
@@ -691,39 +786,39 @@ fn item_row(
                     };
                     ui.text(subtitle)
                         .text_size(12)
-                        .text_color(MUTED)
+                        .text_color(pal.muted)
                         .w_fill()
                         .truncate();
                 });
-                ui.column().w(98).gap(3).items_end().children(|ui| {
-                    value(ui, item.bytes);
+                ui.column().w(104).gap(3).items_end().children(|ui| {
+                    value(ui, pal, item.bytes);
                     ui.text(
                         item.age
-                            .map(format_days_ago)
-                            .unwrap_or_else(|| format!("{} 个文件", item.files)),
+                            .map(|d| lang.days_ago(d))
+                            .unwrap_or_else(|| lang.count_files(item.files)),
                     )
                     .text_size(12)
-                    .text_color(MUTED);
+                    .text_color(pal.muted);
                 });
                 if ui
-                    .button("条目详情")
+                    .button(lang.t("条目详情", "Details"))
                     .small()
                     .ghost()
                     .icon(IconName::Info)
                     .icon_only()
-                    .aria_label(format_args!("查看 {} 的完整路径", item.name))
-                    .tooltip("查看完整路径")
+                    .aria_label(item.name)
+                    .tooltip(lang.t("查看完整路径", "Inspect full path"))
                     .clicked()
                 {
                     *detail = Some(Detail {
                         name: item.name.into(),
                         path: item.path.display().to_string(),
                         meta: format!(
-                            "{}  ·  {}  ·  {}  ·  {} 个文件",
+                            "{}  ·  {}  ·  {}  ·  {}",
                             item.source,
                             item.category,
                             format_bytes(item.bytes),
-                            item.files
+                            lang.count_files(item.files)
                         ),
                         copied: false,
                     });
@@ -748,25 +843,32 @@ fn set_checked(checked: &mut HashSet<PathBuf>, path: &Path, selected: bool) {
     }
 }
 
-fn value(ui: &mut Ui<'_>, bytes: u64) {
+fn value(ui: &mut Ui<'_>, pal: Palette, bytes: u64) {
     ui.text(format_bytes(bytes))
         .w_fill()
         .text_align(Align::End)
         .text_size(14)
         .font_semibold()
-        .text_color(INK);
+        .text_color(pal.ink);
 }
 
-fn filtered_empty(ui: &mut Ui<'_>, reset: &mut bool) {
+fn filtered_empty(ui: &mut Ui<'_>, pal: Palette, lang: Lang, reset: &mut bool) {
     ui.column()
         .fill()
         .justify_center()
         .items_center()
         .gap(10)
         .children(|ui| {
-            ui.icon(IconName::Search).size(23).text_color(MUTED);
-            ui.text("没有匹配的条目").text_color(INK).font_semibold();
-            if ui.button("清除筛选").small().outline().clicked() {
+            ui.icon(IconName::Search).size(23).text_color(pal.muted);
+            ui.text(lang.t("没有匹配的条目", "No Matching Items"))
+                .text_color(pal.ink)
+                .font_semibold();
+            if ui
+                .button(lang.t("清除筛选", "Clear Filters"))
+                .small()
+                .outline()
+                .clicked()
+            {
                 *reset = true;
             }
         });

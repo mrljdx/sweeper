@@ -3,6 +3,8 @@ use cpui::{Color, FileDialog, IconName as Icon, Ui};
 
 impl SweeperApp {
     pub(super) fn setup(&mut self, ui: &mut Ui<'_>) {
+        let pal = self.palette();
+        let lang = self.prefs.lang;
         let compact = ui.available_width() < 720.;
         let padding = if compact { 20 } else { 32 };
         ui.scroll().fill().p(padding).gap(22).children(|ui| {
@@ -15,57 +17,65 @@ impl SweeperApp {
                 .w_fill()
                 .items_center()
                 .px(if compact { 22 } else { 30 })
-                .py(20)
-                .gap(12)
+                .py(22)
+                .gap(16)
                 .rounded(16)
-                .bg(FOREST)
+                .bg(pal.hero_bg)
                 .children(|ui| {
                     ui.column().w_fill().gap(10).children(|ui| {
                         ui.row().items_center().gap(7).children(|ui| {
-                            ui.icon(Icon::FolderOpen).size(16).text_color(MINT);
-                            ui.text("扫描位置")
-                                .text_size(13)
-                                .font_medium()
-                                .text_color(MINT);
+                            ui.icon(Icon::FolderOpen).size(15).text_color(pal.mint);
+                            ui.text(lang.t("扫描位置", "SCAN LOCATION"))
+                                .text_size(12)
+                                .font_semibold()
+                                .text_color(pal.mint);
                         });
                         let title = name.as_deref().unwrap_or(if self.root.is_some() {
-                            "已选文件夹"
+                            lang.t("已选文件夹", "Selected Folder")
                         } else {
-                            "选择扫描文件夹"
+                            lang.t("选择扫描文件夹", "Choose Folder to Scan")
                         });
                         ui.heading(title)
                             .font_bold()
-                            .text_size(if compact { 29 } else { 34 })
-                            .text_color(SURFACE)
+                            .text_size(if compact { 26 } else { 32 })
+                            .text_color(pal.hero_ink)
                             .truncate();
                         let hint = self
                             .root
                             .as_ref()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "选择一个项目，或拖入包含多个项目的文件夹。".into());
+                            .unwrap_or_else(|| {
+                                lang.t(
+                                    "选择一个项目，或拖入包含多个项目的文件夹。",
+                                    "Choose a project, or drop a workspace folder containing multiple projects.",
+                                )
+                                .into()
+                            });
                         ui.text(&hint)
-                            .text_color(Color::hex(0xcbdccf))
+                            .text_color(pal.hero_sub)
                             .truncate()
                             .tooltip(&hint);
-                        ui.row().pt(6).gap(8).children(|ui| {
+                        ui.row().pt(6).gap(10).children(|ui| {
                             let label = if self.root.is_some() {
-                                "更换文件夹"
+                                lang.t("更换文件夹", "Change Folder")
                             } else {
-                                "选择文件夹"
+                                lang.t("选择文件夹", "Choose Folder")
                             };
                             if ui.button(label).icon(Icon::FolderOpen).clicked() {
-                                let mut dialog =
-                                    FileDialog::open_folder().title("选择项目扫描文件夹");
+                                let mut dialog = FileDialog::open_folder().title(lang.t(
+                                    "选择项目扫描文件夹",
+                                    "Choose Project Workspace Folder",
+                                ));
                                 if let Some(p) = &self.root {
                                     dialog = dialog.directory(p);
                                 }
                                 ui.show_file_dialog("root-folder", dialog);
                             }
                             if ui
-                                .button("输入路径")
+                                .button(lang.t("输入路径", "Enter Path"))
                                 .icon(Icon::Keyboard)
                                 .icon_only()
-                                .tooltip("手动输入路径")
+                                .tooltip(lang.t("手动输入路径", "Type folder path"))
                                 .clicked()
                             {
                                 self.manual_path = Some(
@@ -78,7 +88,7 @@ impl SweeperApp {
                         });
                     });
                     if !compact {
-                        storage_illustration(ui);
+                        storage_illustration(ui, pal);
                     }
                 });
             if let Some(input) = &mut self.manual_path {
@@ -87,12 +97,12 @@ impl SweeperApp {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text_input(input)
                         .autofocus()
-                        .placeholder("文件夹路径")
-                        .aria_label("扫描路径");
-                    if ui.button("使用路径").clicked() {
+                        .placeholder(lang.t("文件夹路径", "Folder path"))
+                        .aria_label(lang.t("扫描路径", "Scan path"));
+                    if ui.button(lang.t("使用路径", "Use Path")).clicked() {
                         use_path = Some(PathBuf::from(&*input));
                     }
-                    cancel = ui.button("取消").ghost().clicked();
+                    cancel = ui.button(lang.t("取消", "Cancel")).ghost().clicked();
                 });
                 if cancel {
                     self.manual_path = None;
@@ -101,41 +111,53 @@ impl SweeperApp {
                     self.set_root(p);
                 }
             }
-            ui.column().w_fill().gap(12).children(|ui| {
-                ui.heading("扫描范围").text_size(20);
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading(lang.t("扫描范围", "Scan Scope"))
+                    .text_size(18)
+                    .text_color(pal.ink);
                 ui.column()
                     .w_fill()
-                    .border(1, LINE)
+                    .border(1, pal.line)
                     .rounded(12)
-                    .bg(SURFACE)
+                    .bg(pal.surface)
                     .children(|ui| {
                         scope_row(
                             ui,
+                            pal,
+                            lang,
                             Icon::Folders,
-                            GREEN,
-                            PALE,
-                            "项目构建产物",
-                            "所选目录中的依赖、编译输出与工具缓存。",
+                            pal.accent,
+                            pal.accent_tint,
+                            lang.t("项目构建产物", "Project Build Artifacts"),
+                            lang.t(
+                                "所选目录中的依赖、编译输出与工具缓存。",
+                                "Dependencies, build outputs, and tool caches in the selected folder.",
+                            ),
                             None,
                         );
                         ui.separator();
                         scope_row(
                             ui,
+                            pal,
+                            lang,
                             Icon::Sparkle,
-                            BLUE,
-                            Color::hex(0xe8eff7),
-                            "AI 临时文件",
-                            "扩展到 Agent 缓存和系统临时目录，查找超过 24 小时的任务产物。",
+                            pal.blue,
+                            pal.blue_tint,
+                            lang.t("AI 临时文件", "AI Temp Files"),
+                            lang.t(
+                                "扩展到 Agent 缓存和系统临时目录，查找超过 24 小时的任务产物。",
+                                "Scan Agent caches and system temp folders for task outputs older than 24 hours.",
+                            ),
                             Some(&mut self.options.include_ai),
                         );
                         if self.options.include_ai {
                             ui.row()
                                 .w_fill()
                                 .pl(18)
-                                .pr(12)
-                                .pb(12)
+                                .pr(16)
+                                .pb(14)
                                 .items_center()
-                                .gap(8)
+                                .gap(10)
                                 .children(|ui| {
                                     let label = self
                                         .options
@@ -143,17 +165,25 @@ impl SweeperApp {
                                         .as_ref()
                                         .map(|p| p.display().to_string())
                                         .unwrap_or_else(|| {
-                                            "可指定系统临时目录，或单独存放任务输出的子目录。"
-                                                .into()
+                                            lang.t(
+                                                "可指定系统临时目录，或单独存放任务输出的子目录。",
+                                                "Optionally specify a system temp folder or a dedicated task output subfolder.",
+                                            )
+                                            .into()
                                         });
                                     ui.column().w_fill().children(|ui| {
                                         ui.text(&label)
                                             .text_sm()
-                                            .muted()
+                                            .text_color(pal.muted)
                                             .truncate()
                                             .tooltip(&label);
                                     });
-                                    if ui.button("指定目录").small().outline().clicked() {
+                                    if ui
+                                        .button(lang.t("指定目录", "Choose Folder"))
+                                        .small()
+                                        .outline()
+                                        .clicked()
+                                    {
                                         let initial = self
                                             .options
                                             .scratch_dir
@@ -163,17 +193,20 @@ impl SweeperApp {
                                             "scratch-folder",
                                             FileDialog::open_folder()
                                                 .directory(initial)
-                                                .title("选择临时文件夹"),
+                                                .title(lang.t(
+                                                    "选择临时文件夹",
+                                                    "Choose Temp Folder",
+                                                )),
                                         );
                                     }
                                     if self.options.scratch_dir.is_some()
                                         && ui
-                                            .button("移除指定目录")
+                                            .button(lang.t("移除指定目录", "Remove Folder"))
                                             .small()
                                             .ghost()
                                             .icon(Icon::Close)
                                             .icon_only()
-                                            .tooltip("移除指定目录")
+                                            .tooltip(lang.t("移除指定目录", "Remove Folder"))
                                             .clicked()
                                     {
                                         self.options.scratch_dir = None;
@@ -184,12 +217,18 @@ impl SweeperApp {
                             if let Some(input) = &mut self.scratch_input {
                                 let mut choice = None;
                                 let mut cancel = false;
-                                ui.row().px(16).pb(10).w_fill().gap(8).children(|ui| {
-                                    ui.text_input(input).placeholder("系统临时目录或任务子目录");
-                                    if ui.button("使用路径").clicked() {
+                                ui.row().px(16).pb(12).w_fill().gap(8).children(|ui| {
+                                    ui.text_input(input).placeholder(lang.t(
+                                        "系统临时目录或任务子目录",
+                                        "System temp directory or task subfolder",
+                                    ));
+                                    if ui.button(lang.t("使用路径", "Use Path")).clicked() {
                                         choice = Some(PathBuf::from(&*input));
                                     }
-                                    cancel = ui.button("取消输入").small().ghost().clicked();
+                                    cancel = ui
+                                        .button(lang.t("取消", "Cancel"))
+                                        .ghost()
+                                        .clicked();
                                 });
                                 if cancel {
                                     self.scratch_input = None;
@@ -202,11 +241,16 @@ impl SweeperApp {
                         ui.separator();
                         scope_row(
                             ui,
+                            pal,
+                            lang,
                             Icon::Database,
-                            OCHRE,
-                            Color::hex(0xf4edde),
-                            "共享开发缓存",
-                            "扩展到当前用户的 Gradle、Cargo、Xcode 等开发工具缓存。",
+                            pal.ochre,
+                            pal.ochre_tint,
+                            lang.t("共享开发缓存", "Shared Dev Caches"),
+                            lang.t(
+                                "扩展到当前用户的 Gradle、Cargo、Xcode 等开发工具缓存。",
+                                "Include shared user-level caches for Gradle, Cargo, Xcode, and more.",
+                            ),
                             Some(&mut self.options.include_global),
                         );
                     });
@@ -216,18 +260,22 @@ impl SweeperApp {
         ui.row()
             .w_fill()
             .items_center()
-            .bg(SURFACE)
+            .bg(pal.surface)
             .px(padding)
             .py(14)
             .gap(12)
             .children(|ui| {
-                ui.icon(Icon::ShieldCheck).text_color(GREEN).size(17);
+                ui.icon(Icon::ShieldCheck).text_color(pal.accent).size(17);
                 ui.column().w_fill().children(|ui| {
-                    ui.text("扫描后可逐项勾选并复核路径").muted().text_size(13);
+                    ui.text(lang.t(
+                        "扫描后可逐项勾选并复核路径",
+                        "Review and select every item before cleaning",
+                    ))
+                    .text_color(pal.muted)
+                    .text_size(13);
                 });
                 if ui
-                    .button("开始扫描")
-                    .large()
+                    .button(lang.t("开始扫描", "Start Scan"))
                     .icon_end(Icon::ArrowRight)
                     .primary()
                     .disabled(
@@ -250,31 +298,41 @@ impl SweeperApp {
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
+        let pal = self.palette();
+        let lang = self.prefs.lang;
         let job = worker.kind;
         let cancelling = self.progress.cancelled.load(Ordering::Relaxed);
         ui.column().fill().center().p(30).gap(14).children(|ui| {
             ui.spinner().size(30);
             let title = match job {
-                Job::Scan if cancelling => "正在停止扫描",
-                Job::Scan | Job::Category(_) => "正在扫描文件",
-                Job::Trash => "正在移入回收站",
-                Job::Delete => "正在处理确认的文件",
+                Job::Scan if cancelling => lang.t("正在停止扫描", "Stopping Scan"),
+                Job::Scan | Job::Category(_) => lang.t("正在扫描文件", "Scanning Files"),
+                Job::Trash => lang.t("正在移入回收站", "Moving to Trash"),
+                Job::Delete => lang.t("正在处理确认的文件", "Processing Confirmed Items"),
             };
-            ui.heading(title).text_size(24);
+            ui.heading(title).text_size(24).text_color(pal.ink);
             if job == Job::Scan {
                 if let Some(p) = &self.root {
-                    ui.text(p.display()).muted().truncate();
+                    ui.text(p.display()).text_color(pal.muted).truncate();
                 }
                 let files = self.progress.files_scanned.load(Ordering::Relaxed);
                 let bytes = self.progress.bytes_found.load(Ordering::Relaxed);
-                ui.text(format!(
-                    "已检查 {files} 个文件  ·  {}  ·  {:.0} 秒",
-                    format_bytes(bytes),
-                    worker.started.elapsed().as_secs_f64()
-                ))
-                .text_color(GREEN);
+                let stats = if lang.is_en() {
+                    format!(
+                        "{files} files checked  ·  {}  ·  {:.0}s",
+                        format_bytes(bytes),
+                        worker.started.elapsed().as_secs_f64()
+                    )
+                } else {
+                    format!(
+                        "已检查 {files} 个文件  ·  {}  ·  {:.0} 秒",
+                        format_bytes(bytes),
+                        worker.started.elapsed().as_secs_f64()
+                    )
+                };
+                ui.text(stats).text_color(pal.accent);
                 if ui
-                    .button("取消扫描")
+                    .button(lang.t("取消扫描", "Cancel Scan"))
                     .outline()
                     .disabled(cancelling)
                     .clicked()
@@ -282,19 +340,29 @@ impl SweeperApp {
                     self.progress.cancelled.store(true, Ordering::Relaxed);
                 }
             } else {
-                ui.text(format!(
-                    "正在核对并处理 {} 项，结果会列在操作记录中。",
-                    self.checked_paths.len()
-                ))
-                .muted();
+                let msg = if lang.is_en() {
+                    format!(
+                        "Verifying and processing {}. Results will appear in Activity.",
+                        lang.count_items(self.checked_paths.len())
+                    )
+                } else {
+                    format!(
+                        "正在核对并处理 {} 项，结果会列在操作记录中。",
+                        self.checked_paths.len()
+                    )
+                };
+                ui.text(msg).text_color(pal.muted);
             }
         });
         ui.request_repaint_after(Duration::from_millis(250));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scope_row(
     ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
     icon: Icon,
     color: Color,
     background: Color,
@@ -311,13 +379,19 @@ fn scope_row(
         .children(|ui| {
             tile(ui, icon, color, background, 40);
             ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(title).text_size(15).font_semibold();
-                ui.text(hint).text_size(13).muted();
+                ui.text(title)
+                    .text_size(15)
+                    .font_semibold()
+                    .text_color(pal.ink);
+                ui.text(hint).text_size(13).text_color(pal.muted);
             });
             if let Some(value) = enabled {
                 ui.switch(value, "").aria_label(title);
             } else {
-                ui.text("默认扫描").text_sm().text_color(GREEN);
+                ui.text(lang.t("默认扫描", "Always On"))
+                    .text_sm()
+                    .font_medium()
+                    .text_color(pal.accent);
             }
         });
 }

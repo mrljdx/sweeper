@@ -1,5 +1,7 @@
 mod activity;
 mod category;
+mod i18n;
+mod prefs;
 mod results;
 mod review;
 mod setup;
@@ -15,7 +17,9 @@ use crate::cleaner::{self, CleanupReport, TrashFailure};
 use crate::history::{Batch, History, SpaceProbe};
 use crate::model::{ScanCategory, ScanSnapshot, format_bytes};
 use crate::scanner::{ScanOptions, ScanProgress, scan_all, scan_category};
-use cpui::{App, FileDialogOutcome, IconName as Icon, Options, Ui};
+use cpui::{App, CursorIcon, FileDialogOutcome, IconName as Icon, Options, Ui};
+use i18n::Lang;
+use prefs::UserPrefs;
 use visual::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -27,16 +31,18 @@ enum Tab {
     Global,
     Queue,
     Activity,
+    Settings,
 }
 impl Tab {
-    fn label(self) -> &'static str {
+    fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Setup => "扫描设置",
-            Self::Projects => "项目产物",
-            Self::Ai => "AI 临时文件",
-            Self::Global => "开发缓存",
-            Self::Queue => "清理清单",
-            Self::Activity => "操作记录",
+            Self::Setup => lang.t("扫描设置", "Scan Setup"),
+            Self::Projects => lang.t("项目产物", "Projects"),
+            Self::Ai => lang.t("AI 临时文件", "AI Temp"),
+            Self::Global => lang.t("开发缓存", "Dev Caches"),
+            Self::Queue => lang.t("清理清单", "Review Queue"),
+            Self::Activity => lang.t("操作记录", "Activity"),
+            Self::Settings => lang.t("偏好设置", "Preferences"),
         }
     }
 }
@@ -73,6 +79,7 @@ struct Record {
 #[derive(Default)]
 struct SweeperApp {
     tab: Tab,
+    prefs: UserPrefs,
     root: Option<PathBuf>,
     options: ScanOptions,
     scope_form: Option<category::ScopeForm>,
@@ -95,6 +102,15 @@ struct SweeperApp {
 }
 
 impl SweeperApp {
+    pub(super) fn palette(&self) -> Palette {
+        Palette::for_mode(self.prefs.theme_mode.is_dark())
+    }
+
+    pub(super) fn apply_theme(&self, ui: &mut Ui<'_>) {
+        ui.set_appearance(self.prefs.theme_mode.appearance());
+        ui.set_theme(self.palette().to_theme());
+    }
+
     fn note(&mut self, title: impl Into<String>, detail: impl Into<String>, warning: bool) {
         let time = std::time::SystemTime::now();
         self.records.push(Record {
@@ -165,6 +181,7 @@ impl SweeperApp {
         let Some(snap) = self.snapshot.take() else {
             return;
         };
+        let lang = self.prefs.lang;
         let mut paths: Vec<_> = self.checked_paths.iter().cloned().collect();
         paths.sort();
         let failures: Vec<_> = paths.iter().filter_map(|p| self.failed.remove(p)).collect();
@@ -177,10 +194,13 @@ impl SweeperApp {
             };
             let mut batch = Batch::from_report(&snap, &report);
             batch.space_change = probe.change(&report);
-            let warning = batch
-                .save()
-                .err()
-                .map(|e| format!("本批记录仅在本次运行可用，无法保存到磁盘（{e}）。"));
+            let warning = batch.save().err().map(|e| {
+                if lang.is_en() {
+                    format!("This batch is only available in this session and could not be saved ({e}).")
+                } else {
+                    format!("本批记录仅在本次运行可用，无法保存到磁盘（{e}）。")
+                }
+            });
             Finished::Clean(Box::new(snap), report, batch, warning)
         });
     }
@@ -194,11 +214,12 @@ impl SweeperApp {
             return;
         }
         self.worker = None;
+        let lang = self.prefs.lang;
         match result {
             Ok(Finished::Scan(_) | Finished::Category(_, _))
                 if self.progress.cancelled.load(Ordering::Relaxed) =>
             {
-                self.notices = Some("已取消本次扫描。".into());
+                self.notices = Some(lang.t("已取消本次扫描。", "Scan cancelled.").into());
             }
             Ok(Finished::Scan(Ok(snap))) => {
                 let count = snap
@@ -208,8 +229,16 @@ impl SweeperApp {
                     .sum::<usize>()
                     + snap.ai_temps.len()
                     + snap.global_caches.len();
-                self.note(
-                    "扫描完成",
+                let detail = if lang.is_en() {
+                    format!(
+                        "{}\n{} · {} · {:.1}s · {} skipped",
+                        snap.workspace_root.display(),
+                        lang.count_items(count),
+                        format_bytes(snap.grand_total_bytes()),
+                        snap.scan_duration.as_secs_f64(),
+                        snap.skipped_paths
+                    )
+                } else {
                     format!(
                         "{}\n{} 项候选 · {} · {:.1} 秒 · 跳过 {} 处",
                         snap.workspace_root.display(),
@@ -217,11 +246,22 @@ impl SweeperApp {
                         format_bytes(snap.grand_total_bytes()),
                         snap.scan_duration.as_secs_f64(),
                         snap.skipped_paths
-                    ),
-                    false,
-                );
-                self.notices = (snap.skipped_paths > 0)
-                    .then(|| format!("扫描已完成，{} 处未能完整读取或校验。", snap.skipped_paths));
+                    )
+                };
+                self.note(lang.t("扫描完成", "Scan Complete"), detail, false);
+                self.notices = (snap.skipped_paths > 0).then(|| {
+                    if lang.is_en() {
+                        format!(
+                            "Scan finished with {} paths skipped or unreadable.",
+                            snap.skipped_paths
+                        )
+                    } else {
+                        format!(
+                            "扫描已完成，{} 处未能完整读取或校验。",
+                            snap.skipped_paths
+                        )
+                    }
+                });
                 self.checked_paths.clear();
                 self.failed.clear();
                 self.browse = Default::default();
@@ -240,7 +280,7 @@ impl SweeperApp {
                 self.finish_category(category, snap);
             }
             Ok(Finished::Scan(Err(e)) | Finished::Category(_, Err(e))) => {
-                self.note("扫描失败", &e, true);
+                self.note(lang.t("扫描失败", "Scan Failed"), &e, true);
                 self.notices = Some(e);
             }
             Ok(Finished::Clean(mut snap, mut report, batch, warning)) => {
@@ -253,17 +293,27 @@ impl SweeperApp {
                 }
                 self.activity_view = Default::default();
                 self.batch_filter = None;
-                let summary = format!(
-                    "处理占用 {handled} · 已回收 {} 项 · 永久删除 {} 项 · 跳过 {} 项 · 失败 {} 项",
-                    report.moved.len(),
-                    report.deleted.len(),
-                    report.skipped.len(),
-                    report.failed.len() + report.errors.len()
-                );
+                let summary = if lang.is_en() {
+                    format!(
+                        "Processed {handled} · {} trashed · {} deleted · {} skipped · {} failed",
+                        report.moved.len(),
+                        report.deleted.len(),
+                        report.skipped.len(),
+                        report.failed.len() + report.errors.len()
+                    )
+                } else {
+                    format!(
+                        "处理占用 {handled} · 已回收 {} 项 · 永久删除 {} 项 · 跳过 {} 项 · 失败 {} 项",
+                        report.moved.len(),
+                        report.deleted.len(),
+                        report.skipped.len(),
+                        report.failed.len() + report.errors.len()
+                    )
+                };
                 let mut removed = HashSet::new();
                 for (title, paths) in [
-                    ("已移入回收站", report.moved),
-                    ("已永久删除", report.deleted),
+                    (lang.t("已移入回收站", "Moved to Trash"), report.moved),
+                    (lang.t("已永久删除", "Permanently Deleted"), report.deleted),
                 ] {
                     for path in paths {
                         self.note(title, path.display().to_string(), false);
@@ -274,13 +324,16 @@ impl SweeperApp {
                     }
                 }
                 for (path, reason) in report.skipped.into_iter().chain(report.errors) {
-                    self.note("未完成清理", format!("{}\n{reason}", path.display()), true);
-                    // Changed or inaccessible paths require a new scan before another attempt.
+                    self.note(
+                        lang.t("未完成清理", "Cleanup Skipped"),
+                        format!("{}\n{reason}", path.display()),
+                        true,
+                    );
                     removed.insert(path);
                 }
                 for failure in report.failed {
                     self.note(
-                        "未能移入回收站",
+                        lang.t("未能移入回收站", "Could Not Move to Trash"),
                         format!("{}\n{}", failure.path.display(), failure.reason),
                         true,
                     );
@@ -289,7 +342,7 @@ impl SweeperApp {
                 self.checked_paths.retain(|p| !removed.contains(p));
                 snap.exclude(&removed);
                 self.snapshot = Some(*snap);
-                self.note("清理结果", &summary, false);
+                self.note(lang.t("清理结果", "Cleanup Summary"), &summary, false);
                 for record in &mut self.records[detail_start..] {
                     record.batch_id = Some(batch_id.clone());
                 }
@@ -301,8 +354,11 @@ impl SweeperApp {
                 };
             }
             Err(_) => {
-                let msg = "后台任务意外结束。请重新扫描以核对文件现状。";
-                self.note("任务中断", msg, true);
+                let msg = lang.t(
+                    "后台任务意外结束。请重新扫描以核对文件现状。",
+                    "The background task stopped unexpectedly. Please rescan to verify file status.",
+                );
+                self.note(lang.t("任务中断", "Task Interrupted"), msg, true);
                 self.notices = Some(msg.into());
                 self.tab = Tab::Setup;
                 if self.snapshot.is_none() {
@@ -330,7 +386,14 @@ impl SweeperApp {
         if !ui.is_dialog_open("replace-selection") && !ui.dropped_files().is_empty() {
             match ui.dropped_files() {
                 [path] if path.is_dir() => self.set_root(path.clone()),
-                _ => self.notices = Some("请拖入一个文件夹。".into()),
+                _ => {
+                    self.notices = Some(
+                        self.prefs
+                            .lang
+                            .t("请拖入一个文件夹。", "Please drop a single folder.")
+                            .into(),
+                    )
+                }
             }
         }
     }
@@ -341,7 +404,15 @@ impl SweeperApp {
             self.notices = None;
             self.manual_path = None;
         } else {
-            self.notices = Some("这个路径不是可读取的文件夹，请重新选择。".into());
+            self.notices = Some(
+                self.prefs
+                    .lang
+                    .t(
+                        "这个路径不是可读取的文件夹，请重新选择。",
+                        "This path is not a readable folder. Please choose another.",
+                    )
+                    .into(),
+            );
         }
     }
     fn set_scratch(&mut self, path: &Path) {
@@ -358,50 +429,108 @@ impl SweeperApp {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui<'_>, compact: bool) {
-        let width = if compact { 164 } else { 204 };
+    fn sidebar(&mut self, ui: &mut Ui<'_>) {
+        let pal = self.palette();
+        let lang = self.prefs.lang;
+        let collapsed = self.prefs.sidebar_collapsed;
+        let busy = self.worker.is_some();
+        let locked = self
+            .worker
+            .as_ref()
+            .is_some_and(|w| !matches!(w.kind, Job::Category(_)));
+
+        if collapsed {
+            // Apple 风格精简图标栏（64px），无文字断行/截断风险
+            ui.column()
+                .w(64)
+                .h_fill()
+                .bg(pal.sidebar)
+                .py(14)
+                .px(10)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    ui.column().pb(14).pt(4).center().children(|ui| {
+                        mark(ui, 34);
+                    });
+                    for (tab, icon, disabled) in [
+                        (Tab::Setup, Icon::FolderOpen, busy),
+                        (Tab::Projects, Icon::Folders, locked),
+                        (Tab::Ai, Icon::Sparkle, locked),
+                        (Tab::Global, Icon::Database, locked),
+                    ] {
+                        rail_item(ui, &mut self.tab, tab, icon, tab.label(lang), disabled, pal);
+                    }
+                    ui.column().w_fill().py(6).children(|ui| ui.separator());
+                    for (tab, icon, disabled) in [
+                        (Tab::Queue, Icon::ClipboardCheck, busy),
+                        (Tab::Activity, Icon::History, locked),
+                    ] {
+                        rail_item(ui, &mut self.tab, tab, icon, tab.label(lang), disabled, pal);
+                    }
+                    ui.spacer();
+                    rail_item(
+                        ui,
+                        &mut self.tab,
+                        Tab::Settings,
+                        Icon::Settings,
+                        Tab::Settings.label(lang),
+                        false,
+                        pal,
+                    );
+                    ui.column()
+                        .pt(4)
+                        .center()
+                        .children(|ui| {
+                            ui.icon(Icon::ShieldCheck)
+                                .size(17)
+                                .text_color(pal.accent)
+                                .tooltip(lang.t("回收站优先", "Trash First"));
+                        });
+                });
+            return;
+        }
+
+        // 展开态侧边栏（224px）
         ui.column()
-            .w(width)
+            .w(224)
             .h_fill()
-            .bg(SURFACE)
+            .bg(pal.sidebar)
             .p(14)
-            .gap(6)
+            .gap(4)
             .children(|ui| {
                 ui.row()
                     .items_center()
                     .px(6)
-                    .pt(10)
-                    .pb(28)
-                    .gap(if compact { 8 } else { 10 })
+                    .pt(8)
+                    .pb(20)
+                    .gap(10)
                     .children(|ui| {
-                        mark(ui);
+                        mark(ui, 36);
                         ui.text("Sweeper")
-                            .text_size(if compact { 20 } else { 23 })
-                            .font_bold();
+                            .text_size(21)
+                            .font_bold()
+                            .text_color(pal.ink);
                     });
-                let busy = self.worker.is_some();
-                let locked = self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|w| !matches!(w.kind, Job::Category(_)));
-                ui.sidebar_label("工作台");
-                ui.sidebar_item(&mut self.tab, Tab::Setup, Tab::Setup.label())
-                    .icon(Icon::Settings)
+
+                ui.sidebar_label(lang.t("工作台", "WORKSPACE"));
+                ui.sidebar_item(&mut self.tab, Tab::Setup, Tab::Setup.label(lang))
+                    .icon(Icon::FolderOpen)
                     .disabled(busy);
+
                 ui.column()
-                    .pt(16)
-                    .children(|ui| ui.sidebar_label("分类扫描"));
+                    .pt(14)
+                    .children(|ui| ui.sidebar_label(lang.t("分类扫描", "CATEGORIES")));
                 for (tab, icon) in [
                     (Tab::Projects, Icon::Folders),
                     (Tab::Ai, Icon::Sparkle),
                     (Tab::Global, Icon::Database),
                 ] {
                     let item = ui
-                        .sidebar_item(&mut self.tab, tab, tab.label())
+                        .sidebar_item(&mut self.tab, tab, tab.label(lang))
                         .icon(icon)
                         .disabled(locked);
-                    if !compact
-                        && let Some(s) = &self.snapshot
+                    if let Some(s) = &self.snapshot
                         && tab.category().is_some_and(|c| s.has_category(c))
                     {
                         let bytes = match tab {
@@ -412,59 +541,114 @@ impl SweeperApp {
                         item.badge(format_bytes(bytes));
                     }
                 }
-                ui.column().pt(14).pb(10).children(|ui| ui.separator());
-                ui.sidebar_item(&mut self.tab, Tab::Queue, Tab::Queue.label())
+
+                ui.column().pt(12).pb(8).children(|ui| ui.separator());
+                ui.sidebar_item(&mut self.tab, Tab::Queue, Tab::Queue.label(lang))
                     .icon(Icon::ClipboardCheck)
                     .badge(self.checked_paths.len())
                     .disabled(busy);
-                ui.sidebar_item(&mut self.tab, Tab::Activity, Tab::Activity.label())
+                ui.sidebar_item(&mut self.tab, Tab::Activity, Tab::Activity.label(lang))
                     .icon(Icon::History)
                     .disabled(locked);
+
                 ui.spacer();
+
                 if let Some(s) = &self.snapshot {
                     ui.column()
-                        .p(10)
+                        .p(12)
                         .w_fill()
                         .gap(6)
-                        .bg(PAPER)
+                        .bg(pal.surface)
+                        .border(1, pal.line)
                         .rounded(10)
                         .children(|ui| {
-                            ui.text("当前候选总占用").text_sm().muted();
+                            ui.text(lang.t("当前候选总占用", "Total Candidates"))
+                                .text_size(12)
+                                .text_color(pal.muted);
                             ui.text(format_bytes(s.grand_total_bytes()))
-                                .text_size(20)
-                                .font_semibold();
+                                .text_size(19)
+                                .font_semibold()
+                                .text_color(pal.ink);
                             let bytes = [
                                 s.total_project_bytes,
                                 s.total_ai_bytes,
                                 s.total_global_bytes,
                             ];
+                            let total = s.grand_total_bytes();
                             ui.canvas(cpui::Sizing::FILL, 4).paint(|p| {
                                 let w = p.size().0;
-                                p.rounded(cpui::Rect::new(0., 0., w, 4.), 2., LINE);
-                                let mut x = 0.;
-                                for (b, color) in bytes.into_iter().zip([GREEN, BLUE, OCHRE]) {
-                                    if b > 0 {
-                                        let width =
-                                            w * (b as f64 / s.grand_total_bytes() as f64) as f32;
-                                        p.rounded(
-                                            cpui::Rect::new(x, 0., (width - 1.).max(0.), 4.),
-                                            2.,
-                                            color,
-                                        );
-                                        x += width;
+                                p.rounded(cpui::Rect::new(0., 0., w, 4.), 2., pal.line);
+                                if total > 0 {
+                                    let mut x = 0.;
+                                    for (b, color) in
+                                        bytes.into_iter().zip([pal.accent, pal.blue, pal.ochre])
+                                    {
+                                        if b > 0 {
+                                            let width = w * (b as f64 / total as f64) as f32;
+                                            p.rounded(
+                                                cpui::Rect::new(x, 0., (width - 1.).max(0.), 4.),
+                                                2.,
+                                                color,
+                                            );
+                                            x += width;
+                                        }
                                     }
                                 }
                             });
                         });
                 }
-                ui.row().items_center().p(8).gap(8).children(|ui| {
-                    ui.icon(Icon::ShieldCheck).size(17).text_color(GREEN);
-                    ui.text("回收站优先")
-                        .text_size(12)
-                        .text_color(GREEN)
-                        .font_medium();
+
+                ui.column().pt(6).gap(2).w_fill().children(|ui| {
+                    ui.sidebar_item(&mut self.tab, Tab::Settings, Tab::Settings.label(lang))
+                        .icon(Icon::Settings);
+                    ui.row().items_center().px(8).py(6).gap(8).children(|ui| {
+                        ui.icon(Icon::ShieldCheck).size(15).text_color(pal.accent);
+                        ui.text(lang.t("回收站优先", "Trash First"))
+                            .text_size(12)
+                            .text_color(pal.accent)
+                            .font_medium();
+                    });
                 });
             });
+    }
+}
+
+fn rail_item(
+    ui: &mut Ui<'_>,
+    current: &mut Tab,
+    target: Tab,
+    icon: Icon,
+    label: &str,
+    disabled: bool,
+    pal: Palette,
+) {
+    let active = *current == target;
+    let (_, resp) = ui
+        .row()
+        .size(42, 36)
+        .rounded(9)
+        .center()
+        .bg(if active { pal.accent_tint } else { pal.sidebar })
+        .hover(|s| {
+            if !disabled && !active {
+                s.bg(pal.surface)
+            } else {
+                s
+            }
+        })
+        .children_with_response(|ui| {
+            ui.icon(icon)
+                .size(18)
+                .text_color(if active { pal.accent } else { pal.muted })
+                .tooltip(label);
+        });
+    if !disabled {
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if resp.clicked() {
+            *current = target;
+        }
     }
 }
 
@@ -475,7 +659,15 @@ impl App for SweeperApp {
             .as_ref()
             .is_some_and(|w| matches!(w.kind, Job::Trash | Job::Delete))
         {
-            self.notices = Some("正在完成清理并保存记录，完成后即可关闭窗口。".into());
+            self.notices = Some(
+                self.prefs
+                    .lang
+                    .t(
+                        "正在完成清理并保存记录，完成后即可关闭窗口。",
+                        "Finishing cleanup and saving records. You can close once complete.",
+                    )
+                    .into(),
+            );
             return false;
         }
         self.progress.cancelled.store(true, Ordering::Relaxed);
@@ -485,27 +677,56 @@ impl App for SweeperApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.poll();
         self.picker_results(ui);
-        let compact = ui.available_width() < 1060.;
+        let pal = self.palette();
+        let lang = self.prefs.lang;
+
         ui.row().fill().gap(0).children(|ui| {
             let current_tab = self.tab;
-            self.sidebar(ui, compact);
+            self.sidebar(ui);
             if current_tab != self.tab {
                 self.notices = None;
             }
-            ui.column().w(1).h_fill().bg(LINE).children(|_| {});
-            ui.column().fill().gap(0).bg(PAPER).children(|ui| {
+            ui.column().w(1).h_fill().bg(pal.line).children(|_| {});
+            ui.column().fill().gap(0).bg(pal.paper).children(|ui| {
+                // 顶部 Apple 风格标题与面包屑工具栏
                 ui.row()
                     .h(48)
                     .w_fill()
                     .items_center()
-                    .px(26)
+                    .px(18)
                     .gap(10)
-                    .bg(SURFACE)
+                    .bg(pal.surface)
                     .children(|ui| {
-                        ui.icon(Icon::HardDrive).size(15).text_color(MUTED);
-                        ui.text("本机").text_sm().muted();
-                        ui.icon(Icon::ChevronRight).size(12).text_color(MUTED);
-                        ui.text(self.tab.label()).text_sm().font_semibold();
+                        // 侧边栏收起/展开切换按钮
+                        let (_, toggle_resp) = ui
+                            .row()
+                            .size(30, 28)
+                            .rounded(7)
+                            .center()
+                            .hover(|s| s.bg(pal.paper))
+                            .children_with_response(|ui| {
+                                sidebar_toggle_icon(ui, self.prefs.sidebar_collapsed, pal.muted);
+                            });
+                        if toggle_resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if toggle_resp.clicked() {
+                            self.prefs.sidebar_collapsed = !self.prefs.sidebar_collapsed;
+                            self.prefs.save();
+                        }
+
+                        ui.column().size(1, 16).bg(pal.line).children(|_| {});
+
+                        ui.icon(Icon::HardDrive).size(15).text_color(pal.muted);
+                        ui.text(lang.t("本机", "This Mac"))
+                            .text_sm()
+                            .text_color(pal.muted);
+                        ui.icon(Icon::ChevronRight).size(12).text_color(pal.muted);
+                        ui.text(self.tab.label(lang))
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(pal.ink);
+
                         if let Some(Worker {
                             kind: Job::Category(active),
                             ..
@@ -514,9 +735,14 @@ impl App for SweeperApp {
                         {
                             ui.spacer();
                             ui.spinner();
-                            ui.text(format!("正在扫描{}", category::info(*active).1))
-                                .text_sm()
-                                .text_color(GREEN);
+                            let cat_label = category::info(*active, lang, pal).1;
+                            ui.text(if lang.is_en() {
+                                format!("Scanning {cat_label}...")
+                            } else {
+                                format!("正在扫描 {cat_label}")
+                            })
+                            .text_sm()
+                            .text_color(pal.accent);
                         } else if let Some(category) = self.tab.category()
                             && let Some(p) = self
                                 .snapshot
@@ -528,7 +754,7 @@ impl App for SweeperApp {
                             ui.text(p.display())
                                 .mono()
                                 .text_sm()
-                                .muted()
+                                .text_color(pal.muted)
                                 .truncate()
                                 .tooltip(p.display());
                         }
@@ -538,20 +764,20 @@ impl App for SweeperApp {
                     ui.row()
                         .w_fill()
                         .px(22)
-                        .py(5)
+                        .py(6)
                         .items_center()
                         .gap(10)
-                        .bg(PALE)
+                        .bg(pal.accent_tint)
                         .children(|ui| {
-                            ui.icon(Icon::Info).size(16).text_color(GREEN);
+                            ui.icon(Icon::Info).size(16).text_color(pal.accent);
                             ui.column().w_fill().children(|ui| {
-                                ui.text(message).text_sm();
+                                ui.text(message).text_sm().text_color(pal.ink);
                             });
                             if ui
-                                .button("关闭通知")
+                                .button(lang.t("关闭通知", "Dismiss"))
                                 .icon(Icon::Close)
                                 .icon_only()
-                                .tooltip("关闭通知")
+                                .tooltip(lang.t("关闭通知", "Dismiss"))
                                 .small()
                                 .ghost()
                                 .clicked()
@@ -573,6 +799,7 @@ impl App for SweeperApp {
                     Tab::Projects | Tab::Ai | Tab::Global => self.browse_view(ui),
                     Tab::Queue => self.queue(ui),
                     Tab::Activity => self.activity(ui),
+                    Tab::Settings => self.preferences(ui),
                 }
             });
         });
@@ -631,18 +858,29 @@ fn local_date_time(time: std::time::SystemTime) -> String {
 }
 
 pub fn run_gui() -> Result<(), cpui::Error> {
+    let prefs = UserPrefs::load();
+    let pal = Palette::for_mode(prefs.theme_mode.is_dark());
     let options = Options::new("Sweeper")
-        .size(1160, 760)
-        .min_size(800, 600)
-        .theme(theme())
-        .appearance(cpui::Appearance::Light)
-        .locale(cpui::Locale::zh_cn());
-    let mut app = SweeperApp::default();
+        .size(1180, 760)
+        .min_size(820, 600)
+        .theme(pal.to_theme())
+        .appearance(prefs.theme_mode.appearance())
+        .locale(prefs.lang.cpui_locale());
+    let mut app = SweeperApp {
+        prefs,
+        ..Default::default()
+    };
     match History::load() {
         Ok(history) => {
             app.history = history;
         }
-        Err(e) => app.history_warning = Some(format!("历史记录暂时无法读取（{e}）。")),
+        Err(e) => {
+            app.history_warning = Some(if prefs.lang.is_en() {
+                format!("History is temporarily unavailable ({e}).")
+            } else {
+                format!("历史记录暂时无法读取（{e}）。")
+            });
+        }
     }
     cpui::run(options, app)
 }

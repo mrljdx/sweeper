@@ -9,6 +9,7 @@ struct Selected<'a> {
 
 impl SweeperApp {
     fn selection(&self) -> Vec<Selected<'_>> {
+        let lang = self.prefs.lang;
         let mut items = Vec::with_capacity(self.checked_paths.len());
         if let Some(s) = &self.snapshot {
             for p in &s.projects {
@@ -29,7 +30,7 @@ impl SweeperApp {
                         name: &a.name,
                         path: &a.path,
                         bytes: a.size_bytes,
-                        source: a.tool.label(),
+                        source: lang.ai_tool(a.tool),
                     });
                 }
             }
@@ -50,23 +51,31 @@ impl SweeperApp {
 
     pub(super) fn browse_view(&mut self, ui: &mut Ui<'_>) {
         self.category_body(ui);
+        let pal = self.palette();
+        let lang = self.prefs.lang;
         let bytes: u64 = self.selection().iter().map(|i| i.bytes).sum();
         ui.separator();
         ui.row()
-            .px(22)
+            .px(24)
             .py(12)
             .w_fill()
             .items_center()
-            .bg(SURFACE)
+            .bg(pal.surface)
             .gap(10)
             .children(|ui| {
-                ui.icon(Icon::ClipboardCheck).size(18).text_color(GREEN);
-                ui.text(format!("已选 {} 项", self.checked_paths.len()))
-                    .font_semibold();
-                ui.text(format_bytes(bytes)).text_color(MUTED);
+                ui.icon(Icon::ClipboardCheck)
+                    .size(18)
+                    .text_color(pal.accent);
+                let sel_text = if lang.is_en() {
+                    format!("{} selected", lang.count_items(self.checked_paths.len()))
+                } else {
+                    format!("已选 {} 项", self.checked_paths.len())
+                };
+                ui.text(sel_text).font_semibold().text_color(pal.ink);
+                ui.text(format_bytes(bytes)).text_color(pal.muted);
                 ui.spacer();
                 if ui
-                    .button("查看清单")
+                    .button(lang.t("查看清单", "Review Queue"))
                     .icon_end(Icon::ArrowRight)
                     .primary()
                     .disabled(self.checked_paths.is_empty())
@@ -78,6 +87,8 @@ impl SweeperApp {
     }
 
     pub(super) fn queue(&mut self, ui: &mut Ui<'_>) {
+        let pal = self.palette();
+        let lang = self.prefs.lang;
         let items = self.selection();
         let bytes: u64 = items.iter().map(|i| i.bytes).sum();
         let count = items.len();
@@ -86,20 +97,26 @@ impl SweeperApp {
         let mut clear = false;
         let mut browse = false;
         let all_failed = count > 0 && items.iter().all(|i| self.failed.contains_key(i.path));
-        ui.column().fill().p(22).gap(14).children(|ui| {
-            ui.heading("清理清单").text_size(25);
+        ui.column().fill().p(24).gap(14).children(|ui| {
+            ui.heading(lang.t("清理清单", "Review Queue"))
+                .text_size(25)
+                .text_color(pal.ink);
             if items.is_empty() {
                 empty(
                     ui,
+                    pal,
                     Icon::ClipboardCheck,
-                    "清单为空",
-                    "勾选扫描结果中的文件或目录，即可在这里核对。",
+                    lang.t("清单为空", "Queue is Empty"),
+                    lang.t(
+                        "勾选扫描结果中的文件或目录，即可在这里核对。",
+                        "Select files or folders from scan results to review them here.",
+                    ),
                 );
                 if ui
                     .button(if self.snapshot.is_some() {
-                        "浏览扫描结果"
+                        lang.t("浏览扫描结果", "Browse Results")
                     } else {
-                        "选择扫描位置"
+                        lang.t("选择扫描位置", "Go to Scan Setup")
                     })
                     .outline()
                     .clicked()
@@ -112,26 +129,36 @@ impl SweeperApp {
                 .w_fill()
                 .px(18)
                 .py(14)
-                .bg(PALE)
+                .bg(pal.accent_tint)
                 .rounded(12)
                 .gap(12)
                 .items_center()
                 .children(|ui| {
-                    ui.icon(Icon::ShieldCheck).text_color(GREEN);
+                    ui.icon(Icon::ShieldCheck).text_color(pal.accent);
                     ui.column().w_fill().gap(3).children(|ui| {
-                        ui.text(format!("已选 {count} 项  ·  {}", format_bytes(bytes)))
-                            .font_bold()
-                            .text_color(GREEN);
-                        ui.text("移入回收站后仍可恢复。清空系统回收站后，空间才会释放。")
-                            .text_sm()
-                            .text_color(MUTED);
+                        let summary = if lang.is_en() {
+                            format!("{} selected  ·  {}", lang.count_items(count), format_bytes(bytes))
+                        } else {
+                            format!("已选 {count} 项  ·  {}", format_bytes(bytes))
+                        };
+                        ui.text(summary).font_bold().text_color(pal.accent);
+                        ui.text(lang.t(
+                            "移入回收站后仍可恢复。清空系统回收站后，空间才会释放。",
+                            "Items moved to Trash can still be restored. Disk space is freed once you empty Trash.",
+                        ))
+                        .text_sm()
+                        .text_color(pal.muted);
                     });
-                    clear = ui.button("取消全选").small().ghost().clicked();
+                    clear = ui
+                        .button(lang.t("取消全选", "Clear All"))
+                        .small()
+                        .ghost()
+                        .clicked();
                 });
             ui.column()
                 .fill()
-                .bg(SURFACE)
-                .border(1, LINE)
+                .bg(pal.surface)
+                .border(1, pal.line)
                 .rounded(12)
                 .overflow_hidden()
                 .children(|ui| {
@@ -150,7 +177,7 @@ impl SweeperApp {
                                         let mut selected = true;
                                         if ui
                                             .checkbox(&mut selected, "")
-                                            .aria_label(format!("保留 {}", i.name))
+                                            .aria_label(i.name)
                                             .changed()
                                         {
                                             remove = Some(i.path.to_path_buf());
@@ -158,29 +185,33 @@ impl SweeperApp {
                                         ui.column().w_fill().gap(3).children(|ui| {
                                             ui.text(format!("{}  /  {}", i.source, i.name))
                                                 .font_semibold()
+                                                .text_color(pal.ink)
                                                 .truncate();
                                             ui.text(i.path.display())
                                                 .mono()
                                                 .text_sm()
-                                                .muted()
+                                                .text_color(pal.muted)
                                                 .truncate()
                                                 .tooltip(i.path.display());
                                             if let Some(msg) = reason {
-                                                ui.text(format!("回收失败 · {msg}"))
+                                                let prefix = lang.t("回收失败", "Trash failed");
+                                                ui.text(format!("{prefix} · {msg}"))
                                                     .text_sm()
-                                                    .text_color(OCHRE)
+                                                    .text_color(pal.ochre)
                                                     .truncate()
                                                     .tooltip(msg);
                                             }
                                         });
-                                        ui.text(format_bytes(i.bytes)).font_medium();
+                                        ui.text(format_bytes(i.bytes))
+                                            .font_medium()
+                                            .text_color(pal.ink);
                                         if ui
-                                            .button("查看完整路径")
+                                            .button(lang.t("查看完整路径", "Full Path"))
                                             .icon(Icon::Info)
                                             .icon_only()
                                             .ghost()
                                             .small()
-                                            .tooltip("查看完整路径")
+                                            .tooltip(lang.t("查看完整路径", "Inspect full path"))
                                             .clicked()
                                         {
                                             let mut details = i.path.display().to_string();
@@ -200,28 +231,36 @@ impl SweeperApp {
             ui.separator();
             ui.row()
                 .w_fill()
-                .px(22)
+                .px(24)
                 .py(12)
-                .bg(SURFACE)
+                .bg(pal.surface)
                 .gap(10)
                 .items_center()
                 .children(|ui| {
                     ui.text(if all_failed {
-                        "所选项目上一次回收失败"
+                        lang.t(
+                            "所选项目上一次回收失败",
+                            "Previous attempt to move these items to Trash failed",
+                        )
                     } else {
-                        "逐项核对后再继续"
+                        lang.t("逐项核对后再继续", "Review each path before continuing")
                     })
                     .text_sm()
-                    .muted();
+                    .text_color(pal.muted);
                     ui.spacer();
-                    if all_failed && ui.button("永久删除…").outline().clicked() {
+                    if all_failed
+                        && ui
+                            .button(lang.t("永久删除…", "Delete Permanently…"))
+                            .outline()
+                            .clicked()
+                    {
                         ui.open_dialog("permanent");
                     }
                     if ui
                         .button(if all_failed {
-                            "重试移入回收站"
+                            lang.t("重试移入回收站", "Retry Move to Trash")
                         } else {
-                            "移入回收站"
+                            lang.t("移入回收站", "Move to Trash")
                         })
                         .primary()
                         .icon(Icon::Trash)
@@ -251,15 +290,26 @@ impl SweeperApp {
     }
 
     pub(super) fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        let lang = self.prefs.lang;
         if ui.is_dialog_open("replace-selection")
             && ui
-                .alert_dialog("replace-selection", "重新扫描并更新清单？")
-                .description(format!(
-                    "新扫描完成后，当前勾选的 {} 项将从清单移除。",
-                    self.checked_paths.len()
-                ))
-                .cancel("保留清单")
-                .confirm("开始扫描")
+                .alert_dialog(
+                    "replace-selection",
+                    lang.t("重新扫描并更新清单？", "Rescan and Replace Queue?"),
+                )
+                .description(if lang.is_en() {
+                    format!(
+                        "{} currently selected will be cleared after the new scan completes.",
+                        lang.count_items(self.checked_paths.len())
+                    )
+                } else {
+                    format!(
+                        "新扫描完成后，当前勾选的 {} 项将从清单移除。",
+                        self.checked_paths.len()
+                    )
+                })
+                .cancel(lang.t("保留清单", "Keep Queue"))
+                .confirm(lang.t("开始扫描", "Start Scan"))
                 .confirmed()
         {
             self.start_scan(ui);
@@ -274,28 +324,49 @@ impl SweeperApp {
             let dialog = ui.alert_dialog(
                 key,
                 if job == Job::Trash {
-                    "将所选项目移入回收站？"
+                    lang.t("将所选项目移入回收站？", "Move Selected Items to Trash?")
                 } else {
-                    "永久删除这些回收失败的项目？"
+                    lang.t(
+                        "永久删除这些回收失败的项目？",
+                        "Permanently Delete Failed Items?",
+                    )
                 },
             );
             let confirmed = if job == Job::Trash {
-                dialog
-                    .description(format!(
+                let desc = if lang.is_en() {
+                    format!(
+                        "{}, totaling {}. You can restore them later from Trash.",
+                        lang.count_items(count),
+                        format_bytes(total)
+                    )
+                } else {
+                    format!(
                         "共 {count} 项，合计 {}。之后可以从系统回收站恢复。",
                         format_bytes(total)
-                    ))
-                    .cancel("返回清单")
-                    .confirm("确认移入")
+                    )
+                };
+                dialog
+                    .description(desc)
+                    .cancel(lang.t("返回清单", "Back"))
+                    .confirm(lang.t("确认移入", "Move to Trash"))
                     .confirmed()
             } else {
-                dialog
-                    .description(format!(
+                let desc = if lang.is_en() {
+                    format!(
+                        "{} · {}. Sweeper will retry Trash first; if that fails again, items will be permanently deleted.",
+                        lang.count_items(count),
+                        format_bytes(total)
+                    )
+                } else {
+                    format!(
                         "{count} 项 · {}。将再次尝试回收。若仍失败，将永久删除，无法从回收站恢复。",
                         format_bytes(total)
-                    ))
-                    .cancel("保留文件")
-                    .confirm("确认永久删除")
+                    )
+                };
+                dialog
+                    .description(desc)
+                    .cancel(lang.t("保留文件", "Keep Files"))
+                    .confirm(lang.t("确认永久删除", "Delete Permanently"))
                     .danger()
                     .confirmed()
             };
@@ -309,12 +380,17 @@ impl SweeperApp {
                     ui.textarea(detail)
                         .read_only()
                         .multiline(5)
-                        .aria_label("完整信息");
+                        .aria_label(lang.t("完整信息", "Full details"));
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                        if ui.button("复制").icon(Icon::Copy).outline().clicked() {
+                        if ui
+                            .button(lang.t("复制", "Copy"))
+                            .icon(Icon::Copy)
+                            .outline()
+                            .clicked()
+                        {
                             ui.copy_text(detail.as_str());
                         }
-                        if ui.button("完成").primary().clicked() {
+                        if ui.button(lang.t("完成", "Done")).primary().clicked() {
                             ui.close_dialog("detail");
                         }
                     });

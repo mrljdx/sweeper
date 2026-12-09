@@ -1,34 +1,115 @@
 use cpui::{Color, FillRule, IconName, Painter, Path, Rect, Theme, Ui};
 
-pub(super) const INK: Color = Color::hex(0x1b302a);
-pub(super) const MUTED: Color = Color::hex(0x61726a);
-pub(super) const GREEN: Color = Color::hex(0x195c48);
-pub(super) const LINE: Color = Color::hex(0xd9e1d9);
-pub(super) const SURFACE: Color = Color::hex(0xfffffd);
-pub(super) const PALE: Color = Color::hex(0xe8f1e8);
-pub(super) const PAPER: Color = Color::hex(0xf5f6f1);
-pub(super) const FOREST: Color = Color::hex(0x163d32);
-pub(super) const MINT: Color = Color::hex(0xbde7af);
-pub(super) const BLUE: Color = Color::hex(0x4b718f);
-pub(super) const OCHRE: Color = Color::hex(0x93672a);
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub(super) dark: bool,
+    pub(super) ink: Color,
+    pub(super) muted: Color,
+    pub(super) accent: Color,
+    pub(super) accent_tint: Color,
+    pub(super) line: Color,
+    pub(super) line_strong: Color,
+    pub(super) surface: Color,
+    pub(super) sidebar: Color,
+    pub(super) paper: Color,
+    pub(super) hero_bg: Color,
+    pub(super) hero_ink: Color,
+    pub(super) hero_sub: Color,
+    pub(super) mint: Color,
+    pub(super) blue: Color,
+    pub(super) blue_tint: Color,
+    pub(super) ai_hero: Color,
+    pub(super) ochre: Color,
+    pub(super) ochre_tint: Color,
+    pub(super) global_hero: Color,
+}
 
-pub(super) fn theme() -> Theme {
-    let mut t = Theme::light()
-        .with_accent(GREEN)
-        .with_font_size(14.0)
-        .with_radius(8.0);
-    t.background = PAPER;
-    t.foreground = INK;
-    t.muted_foreground = MUTED;
-    t.surface = SURFACE;
-    t.border = LINE;
-    t.border_strong = Color::hex(0xacb9b0);
-    t.muted = PALE;
-    t.secondary = Color::hex(0xe4eae2);
-    t.secondary_foreground = INK;
-    t.row_height = 38.0;
-    t.control_height = 36.0;
-    t
+impl Palette {
+    pub(super) fn light() -> Self {
+        Self {
+            dark: false,
+            ink: Color::hex(0x1d1d1f),
+            muted: Color::hex(0x6e6e73),
+            accent: Color::hex(0x166850),
+            accent_tint: Color::hex(0xe6f3ee),
+            line: Color::hex(0xe2e5e9),
+            line_strong: Color::hex(0xc5cbd2),
+            surface: Color::hex(0xffffff),
+            sidebar: Color::hex(0xf2f3f5),
+            paper: Color::hex(0xf6f7f9),
+            hero_bg: Color::hex(0x153b30),
+            hero_ink: Color::hex(0xffffff),
+            hero_sub: Color::hex(0xc9dfd6),
+            mint: Color::hex(0xa8e6b8),
+            blue: Color::hex(0x0a66c2),
+            blue_tint: Color::hex(0xe8f1fb),
+            ai_hero: Color::hex(0x1b3654),
+            ochre: Color::hex(0xa65f14),
+            ochre_tint: Color::hex(0xfbf1e4),
+            global_hero: Color::hex(0x4b3823),
+        }
+    }
+
+    pub(super) fn dark() -> Self {
+        Self {
+            dark: true,
+            ink: Color::hex(0xf5f5f7),
+            muted: Color::hex(0x989da6),
+            accent: Color::hex(0x2ec292),
+            accent_tint: Color::hex(0x1a332b),
+            line: Color::hex(0x31353c),
+            line_strong: Color::hex(0x484e58),
+            surface: Color::hex(0x22252a),
+            sidebar: Color::hex(0x1b1d21),
+            paper: Color::hex(0x15171a),
+            hero_bg: Color::hex(0x132b23),
+            hero_ink: Color::hex(0xf5f5f7),
+            hero_sub: Color::hex(0xacc7bc),
+            mint: Color::hex(0x7ee0ae),
+            blue: Color::hex(0x52a8ff),
+            blue_tint: Color::hex(0x1a2c3e),
+            ai_hero: Color::hex(0x16293d),
+            ochre: Color::hex(0xf0a64c),
+            ochre_tint: Color::hex(0x332719),
+            global_hero: Color::hex(0x302418),
+        }
+    }
+
+    pub(super) fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    pub(super) fn to_theme(self) -> Theme {
+        let base = if self.dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        let mut t = base
+            .with_accent(self.accent)
+            .with_font_size(13.5)
+            .with_radius(8.0);
+        t.background = self.paper;
+        t.foreground = self.ink;
+        t.muted_foreground = self.muted;
+        t.surface = self.surface;
+        t.border = self.line;
+        t.border_strong = self.line_strong;
+        t.muted = self.accent_tint;
+        t.secondary = if self.dark {
+            Color::hex(0x2c3037)
+        } else {
+            Color::hex(0xe9ecf0)
+        };
+        t.secondary_foreground = self.ink;
+        t.row_height = 38.0;
+        t.control_height = 34.0;
+        t
+    }
 }
 
 fn shape(p: &mut Painter<'_>, points: &[(f32, f32)], color: Color) {
@@ -41,13 +122,30 @@ fn shape(p: &mut Painter<'_>, points: &[(f32, f32)], color: Color) {
     p.fill_path(&path, FillRule::NonZero, color);
 }
 
-pub(super) fn mark(ui: &mut Ui<'_>) {
+pub(super) fn mark(ui: &mut Ui<'_>, size: i32) {
     static ICON: std::sync::OnceLock<cpui::Bitmap> = std::sync::OnceLock::new();
     let icon = ICON.get_or_init(|| {
         cpui::Bitmap::from_png(include_bytes!("../../assets/macos/Sweeper-128.png"))
             .expect("bundled Sweeper icon")
     });
-    ui.image(icon).size(42, 42);
+    ui.image(icon).size(size, size);
+}
+
+/// Apple SF Symbols 风格的侧边栏收起/展开图标
+pub(super) fn sidebar_toggle_icon(ui: &mut Ui<'_>, collapsed: bool, color: Color) {
+    ui.canvas(18, 16).paint(|p| {
+        let stroke = 1.4;
+        p.line((2.5, 1.5), (15.5, 1.5), stroke, color);
+        p.line((2.5, 14.5), (15.5, 14.5), stroke, color);
+        p.line((1.5, 2.5), (1.5, 13.5), stroke, color);
+        p.line((16.5, 2.5), (16.5, 13.5), stroke, color);
+        p.line((6.5, 1.5), (6.5, 14.5), stroke, color);
+        if !collapsed {
+            p.line((3.2, 5.0), (5.0, 5.0), 1.3, color);
+            p.line((3.2, 8.0), (5.0, 8.0), 1.3, color);
+            p.line((3.2, 11.0), (5.0, 11.0), 1.3, color);
+        }
+    });
 }
 
 pub(super) fn tile(ui: &mut Ui<'_>, icon: IconName, color: Color, background: Color, size: i32) {
@@ -57,12 +155,13 @@ pub(super) fn tile(ui: &mut Ui<'_>, icon: IconName, color: Color, background: Co
         .rounded(10)
         .bg(background)
         .children(|ui| {
-            ui.icon(icon).size(19).text_color(color);
+            ui.icon(icon).size(18).text_color(color);
         });
 }
 
 // Exploded view of the three storage layers, drawn at native display resolution.
-pub(super) fn storage_illustration(ui: &mut Ui<'_>) {
+pub(super) fn storage_illustration(ui: &mut Ui<'_>, pal: Palette) {
+    let forest = pal.hero_bg;
     ui.canvas(228, 150).paint(|p| {
         let grid = Color::hex(0x2d5144);
         for x in (3..228).step_by(12) {
@@ -104,8 +203,8 @@ pub(super) fn storage_illustration(ui: &mut Ui<'_>) {
             );
             shape(p, &points, Color::hex(top));
             p.line(points[0], points[3], 1., outline);
-            p.line((122., y + 42.), (130., y + 39.), 1.6, FOREST);
-            p.line((133., y + 38.), (138., y + 36.), 1.6, FOREST);
+            p.line((122., y + 42.), (130., y + 39.), 1.6, forest);
+            p.line((133., y + 38.), (138., y + 36.), 1.6, forest);
         }
         let ink = Color::hex(0x72947a);
         for dx in [0., 5., 10., 15., 20., 25., 30., 35.] {
@@ -119,15 +218,15 @@ pub(super) fn storage_illustration(ui: &mut Ui<'_>) {
         shape(
             p,
             &[(139., 40.), (151., 35.5), (163., 39.5), (151., 44.)],
-            FOREST,
+            forest,
         );
     });
 }
 
-pub(super) fn empty(ui: &mut Ui<'_>, icon: IconName, title: &str, hint: &str) {
+pub(super) fn empty(ui: &mut Ui<'_>, pal: Palette, icon: IconName, title: &str, hint: &str) {
     ui.column().fill().center().gap(12).children(|ui| {
-        tile(ui, icon, GREEN, PALE, 48);
-        ui.heading(title);
-        ui.text(hint).muted();
+        tile(ui, icon, pal.accent, pal.accent_tint, 48);
+        ui.heading(title).text_color(pal.ink);
+        ui.text(hint).text_color(pal.muted);
     });
 }
