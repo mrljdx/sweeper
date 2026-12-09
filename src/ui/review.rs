@@ -36,11 +36,20 @@ impl SweeperApp {
             }
             for g in &s.global_caches {
                 if self.checked_paths.contains(&g.path) {
+                    let rule = crate::scanner::global::rule_for(&g.name);
+                    let title = rule
+                        .map(|r| super::dev_cache::title(r, lang))
+                        .unwrap_or(&g.name);
+                    let split = rule.is_some_and(|r| r.split);
                     items.push(Selected {
-                        name: &g.name,
+                        name: if split {
+                            g.path.file_name().and_then(|s| s.to_str()).unwrap_or(title)
+                        } else {
+                            title
+                        },
                         path: &g.path,
                         bytes: g.size_bytes,
-                        source: &g.ecosystem,
+                        source: if split { title } else { &g.ecosystem },
                     });
                 }
             }
@@ -50,6 +59,7 @@ impl SweeperApp {
     }
 
     pub(super) fn browse_view(&mut self, ui: &mut Ui<'_>) {
+        self.last_source = Some(self.tab);
         self.category_body(ui);
         let pal = self.palette();
         let lang = self.prefs.lang;
@@ -98,7 +108,7 @@ impl SweeperApp {
         let mut browse = false;
         let all_failed = count > 0 && items.iter().all(|i| self.failed.contains_key(i.path));
         ui.column().fill().p(24).gap(14).children(|ui| {
-            ui.heading(lang.t("清理清单", "Review Queue"))
+            ui.heading(Tab::Queue.label(lang))
                 .text_size(25)
                 .text_color(pal.ink);
             if items.is_empty() {
@@ -116,7 +126,7 @@ impl SweeperApp {
                     .button(if self.snapshot.is_some() {
                         lang.t("浏览扫描结果", "Browse Results")
                     } else {
-                        lang.t("选择扫描位置", "Go to Scan Setup")
+                        lang.t("前往扫描中心", "Go to Scan Center")
                     })
                     .outline()
                     .clicked()
@@ -205,6 +215,10 @@ impl SweeperApp {
                                         ui.text(format_bytes(i.bytes))
                                             .font_medium()
                                             .text_color(pal.ink);
+                                        if ui.button(lang.t("复制路径", "Copy Path")).icon(Icon::Copy).icon_only().ghost().small()
+                                            .tooltip(lang.t("复制完整路径", "Copy full path")).clicked() {
+                                            ui.copy_text(i.path.to_string_lossy().as_ref());
+                                        }
                                         if ui
                                             .button(lang.t("查看完整路径", "Full Path"))
                                             .icon(Icon::Info)
@@ -278,7 +292,7 @@ impl SweeperApp {
         }
         if browse {
             self.tab = if self.snapshot.is_some() {
-                Tab::Projects
+                self.last_source.unwrap_or(Tab::Setup)
             } else {
                 Tab::Setup
             };

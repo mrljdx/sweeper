@@ -1,11 +1,11 @@
+pub(super) mod apps;
 use super::*;
+use crate::model::DetectedAgent;
+pub use apps::active_agent_cache;
 use std::env;
-use std::path::Component;
 
-// Keep the OS spelling as well as its canonical path. On macOS /tmp and
-// /var/folders are aliases, but a symlink supplied inside a temp directory
-// must never authorize a different folder.
-fn temp_roots() -> Vec<(PathBuf, PathBuf)> {
+// Normalize OS temp aliases so /tmp and /private/tmp refer to one scan root.
+fn temp_roots() -> Vec<PathBuf> {
     let mut aliases = vec![env::temp_dir()];
     #[cfg(unix)]
     aliases.push(PathBuf::from("/tmp"));
@@ -22,7 +22,7 @@ fn temp_roots() -> Vec<(PathBuf, PathBuf)> {
             }
             let root = alias.canonicalize().ok()?;
             (root.parent().is_some() && Some(&root) != home.as_ref() && root.is_dir())
-                .then_some((alias, root))
+                .then_some(root)
         })
         .collect()
 }
@@ -44,62 +44,8 @@ fn darwin_user_temp_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
 }
 
-fn known_root<'a>(path: &Path, roots: &'a [(PathBuf, PathBuf)]) -> Option<&'a Path> {
-    roots
-        .iter()
-        .find(|(alias, root)| path == alias || path == root)
-        .map(|(_, root)| root.as_path())
-}
-
-pub(super) fn is_system_temp_root(path: &Path) -> bool {
-    known_root(path, &temp_roots()).is_some()
-}
-
-pub fn validate_scratch_dir(path: &Path) -> Result<PathBuf, String> {
-    validate_scratch_in(path, &temp_roots())
-}
-
-pub(super) fn validate_scratch_in(
-    path: &Path,
-    roots: &[(PathBuf, PathBuf)],
-) -> Result<PathBuf, String> {
-    let invalid = "请选择系统临时目录，或其中专用于任务输出的子文件夹";
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(invalid.into());
-    }
-    if let Some(root) = known_root(path, roots) {
-        fs::read_dir(root)
-            .map_err(|e| format!("无法读取系统临时目录 {}（{e}）", root.display()))?;
-        return Ok(root.to_owned());
-    }
-    for (alias, root) in roots {
-        let Ok(rel) = path
-            .strip_prefix(alias)
-            .or_else(|_| path.strip_prefix(root))
-        else {
-            continue;
-        };
-        let mut target = root.clone();
-        for part in rel.components() {
-            target.push(part);
-            let meta = fs::symlink_metadata(&target)
-                .map_err(|e| format!("无法打开任务目录 {}（{e}）", target.display()))?;
-            if meta.is_symlink() {
-                return Err("请选择实际的任务文件夹，路径中不能包含符号链接".into());
-            }
-            if !meta.is_dir() {
-                return Err("所选路径必须是一个文件夹".into());
-            }
-            if !plain_dir(&target) || !own_item(&target) {
-                return Err("任务子目录必须可访问并属于当前用户".into());
-            }
-            if !scratch_only_dir(&target)? {
-                return Err("该位置包含项目或版本库，请选择单独存放任务输出的临时目录".into());
-            }
-        }
-        return Ok(target);
-    }
-    Err(invalid.into())
+fn is_system_temp_root(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|p| temp_roots().contains(&p))
 }
 
 fn scratch_only_dir(dir: &Path) -> Result<bool, String> {
@@ -131,7 +77,9 @@ fn scratch_only_dir(dir: &Path) -> Result<bool, String> {
                 | ".env"
                 | "credentials.json"
                 | "auth.json"
-        ) || n.ends_with(".xcodeproj")
+        ) || n == ".lock"
+            || n.ends_with(".lock")
+            || n.ends_with(".xcodeproj")
             || n.ends_with(".xcworkspace")
         {
             return Ok(false);
@@ -168,7 +116,9 @@ fn tool(name: &str) -> Option<AiToolKind> {
 
 fn output_file(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    let stem = n.split('.').next().unwrap_or_default();
+    let Some((stem, ext)) = n.rsplit_once('.') else {
+        return false;
+    };
     !n.starts_with('.')
         && ![
             "credential",
@@ -179,32 +129,33 @@ fn output_file(name: &str) -> bool {
             "backup",
             "history",
             "session",
+            "cookie",
+            "private_key",
+            "private-key",
         ]
         .iter()
         .any(|part| stem.contains(part))
-        && n.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(
-                ext,
-                "sh" | "zsh"
-                    | "bash"
-                    | "py"
-                    | "js"
-                    | "mjs"
-                    | "cjs"
-                    | "ts"
-                    | "ps1"
-                    | "swift"
-                    | "log"
-                    | "out"
-                    | "output"
-                    | "txt"
-                    | "json"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "tmp"
-            )
-        })
+        && matches!(
+            ext,
+            "sh" | "zsh"
+                | "bash"
+                | "py"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "ps1"
+                | "swift"
+                | "log"
+                | "out"
+                | "output"
+                | "txt"
+                | "json"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "tmp"
+        )
 }
 
 fn named_task(name: &str, is_dir: bool) -> Option<AiToolKind> {
@@ -221,14 +172,6 @@ fn named_task(name: &str, is_dir: bool) -> Option<AiToolKind> {
     (is_dir || output_file(name))
         .then(|| tool(prefix))
         .flatten()
-}
-
-pub(super) fn workspace_source(name: &str, is_dir: bool) -> Option<Source> {
-    // Ordinary project scripts may be checked-in tools, even when their name mentions an agent.
-    is_dir
-        .then(|| named_task(name, true))
-        .flatten()
-        .map(|tool| Source::Ai(tool, "项目内任务目录 · 名称匹配"))
 }
 
 pub(super) fn direct_outputs(
@@ -284,42 +227,32 @@ fn folders_in(dir: &Path, progress: &ScanProgress) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(super) fn discover(scratch: Option<&Path>, progress: &ScanProgress) -> Vec<Candidate> {
-    let mut result = temp_candidates(scratch, &temp_roots(), progress);
-    if let Some(home) = dirs::home_dir() {
-        let codex_home = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"));
-        let claude_home = env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"));
-        result.extend(home_temps(&home, &codex_home, &claude_home, progress));
+pub(super) fn discover(
+    progress: &ScanProgress,
+    inventory: &mut Vec<DetectedAgent>,
+) -> Vec<Candidate> {
+    let mut result = Vec::new();
+    if let Some(loc) = apps::Locations::local() {
+        let (agents, caches) = apps::app_sources(&loc, progress);
+        *inventory = agents;
+        result.extend(caches);
+        result.extend(home_temps(&loc.home, &loc.codex, &loc.claude, progress));
     }
+    let tools: Vec<_> = inventory.iter().map(|a| a.tool).collect();
+    result.extend(temp_candidates(&temp_roots(), &tools, progress));
     result
 }
 
-// Shared roots always use Agent-specific names and known output locations. Only
-// a dedicated, validated child opts in to reviewing files with arbitrary names.
 pub(super) fn temp_candidates(
-    scratch: Option<&Path>,
-    roots: &[(PathBuf, PathBuf)],
+    roots: &[PathBuf],
+    detected: &[AiToolKind],
     progress: &ScanProgress,
 ) -> Vec<Candidate> {
     let mut result = Vec::new();
-    if let Some(dir) = scratch
-        && known_root(dir, roots).is_none()
-        && roots.iter().any(|(_, root)| dir.starts_with(root))
-    {
-        result.extend(direct_outputs(
-            dir,
-            Source::Ai(AiToolKind::OtherAi, "指定任务目录"),
-            progress,
-        ));
-    }
     let mut seen = HashSet::new();
-    for (_, root) in roots {
+    for root in roots {
         if seen.insert(root) {
-            result.extend(system_temps(root, progress));
+            result.extend(system_temps(root, detected, progress));
         }
     }
     result
@@ -335,11 +268,7 @@ pub(super) fn home_temps(
     let codex_tmp = codex_home.join("tmp");
     // A malformed CODEX_HOME must never turn the shared system temp root into
     // a trusted Codex namespace.
-    if codex_home.parent().is_some()
-        && !codex_tmp
-            .canonicalize()
-            .is_ok_and(|p| is_system_temp_root(&p))
-    {
+    if codex_home.parent().is_some() && !is_system_temp_root(&codex_tmp) {
         result.extend(direct_outputs(
             &codex_tmp,
             Source::Ai(AiToolKind::Codex, "Codex 任务临时文件"),
@@ -364,7 +293,7 @@ pub(super) fn home_temps(
     for project in folders_in(&home.join(".gemini/tmp"), progress) {
         let outputs = project.join("tool-outputs");
         let source = Source::Ai(AiToolKind::Gemini, "Gemini 工具输出");
-        let txt = |name: &str| name.ends_with(".txt");
+        let txt = |name: &str| name.ends_with(".txt") && output_file(name);
         result.extend(files_in(&outputs, source, txt, progress));
         for dir in folders_in(&outputs, progress) {
             if dir
@@ -379,33 +308,82 @@ pub(super) fn home_temps(
     result.extend(files_in(
         &claude_home.join("debug"),
         Source::Ai(AiToolKind::Claude, "Claude 调试日志"),
-        |n| n.ends_with(".txt") || n.ends_with(".log"),
+        |n| (n.ends_with(".txt") || n.ends_with(".log")) && output_file(n),
         progress,
     ));
-    for (sub, kind, category) in [
-        (
-            ".antigravity/tmp",
-            AiToolKind::Antigravity,
-            "Antigravity 临时输出",
-        ),
+    // Each of these directories stores a remote listing. Namespace and hash filename
+    // must both match; configuration, credentials and installed plugins live elsewhere.
+    for sub in [
+        "remote_plugin_catalog",
+        "codex_app_directory",
+        "codex_apps_tools",
+        "bundled_plugin_exclusions",
+    ] {
+        result.extend(files_in(
+            &codex_home.join("cache").join(sub),
+            Source::Ai(AiToolKind::Codex, "远程目录缓存 · 可重新获取"),
+            |n| {
+                n.strip_suffix(".json").is_some_and(|id| {
+                    matches!(id.len(), 16 | 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+            },
+            progress,
+        ));
+    }
+    result.extend(direct_outputs(
+        &home.join(".antigravity/tmp"),
+        Source::Ai(AiToolKind::Antigravity, "Antigravity 临时输出"),
+        progress,
+    ));
+    result.extend(files_in(
+        &home.join(".gemini/antigravity/log"),
+        Source::Ai(AiToolKind::Antigravity, "已轮转的命令行日志"),
+        |n| {
+            n.strip_prefix("cli-")
+                .and_then(|n| n.strip_suffix(".log"))
+                .and_then(|n| n.split_once('_'))
+                .is_some_and(|(d, t)| {
+                    d.len() == 8
+                        && t.len() == 6
+                        && d.bytes().chain(t.bytes()).all(|b| b.is_ascii_digit())
+                })
+        },
+        progress,
+    ));
+    for (sub, tool) in [
         (
             "Library/Caches/com.openai.codex/fsCachedData",
             AiToolKind::Codex,
-            "Codex 网络缓存",
+        ),
+        (
+            "Library/Caches/com.google.GeminiMacOS/fsCachedData",
+            AiToolKind::Gemini,
         ),
     ] {
-        let dir = home.join(sub);
-        let source = Source::Ai(kind, category);
-        if kind == AiToolKind::Codex {
-            result.extend(files_in(&dir, source, |_| true, progress));
-        } else {
-            result.extend(direct_outputs(&dir, source, progress));
-        }
+        result.extend(files_in(
+            &home.join(sub),
+            Source::Ai(tool, "网络响应缓存 · 可重新下载"),
+            |n| {
+                n.len() == 36
+                    && n.bytes().enumerate().all(|(i, c)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            c == b'-'
+                        } else {
+                            c.is_ascii_hexdigit()
+                        }
+                    })
+            },
+            progress,
+        ));
     }
     result
 }
 
-pub(super) fn system_temps(root: &Path, progress: &ScanProgress) -> Vec<Candidate> {
+pub(super) fn system_temps(
+    root: &Path,
+    detected: &[AiToolKind],
+    progress: &ScanProgress,
+) -> Vec<Candidate> {
     let mut result = Vec::new();
     for e in progress.entries(root) {
         let Ok(ft) = e.file_type() else { continue };
@@ -416,7 +394,7 @@ pub(super) fn system_temps(root: &Path, progress: &ScanProgress) -> Vec<Candidat
         }
         let path = e.path();
         if let Some(agent) = named_task(&n, ft.is_dir()) {
-            if !own_item(&path) {
+            if !detected.contains(&agent) || !own_item(&path) {
                 continue;
             }
             let source = Source::Ai(agent, "系统临时任务 · 名称匹配");
@@ -442,4 +420,28 @@ pub(super) fn system_temps(root: &Path, progress: &ScanProgress) -> Vec<Candidat
         }
     }
     result
+}
+
+pub fn english_agent_reason(reason: &str) -> &str {
+    match reason {
+        crate::model::AgentEvidence::TASK_OUTPUT => "Task output",
+        "应用程序" => "Desktop application",
+        "命令行工具" => "CLI executable",
+        "本地数据" => "Local agent data",
+        "应用数据" => "Application data",
+        "应用缓存" => "Application cache",
+        "系统临时任务 · 名称匹配" => "System temporary task · name match",
+        "Codex 任务临时文件" => "Codex temporary task output",
+        "Claude 后台任务输出" => "Claude background task output",
+        "Gemini 工具输出" => "Gemini tool output",
+        "Claude 调试日志" => "Claude debug log",
+        "Antigravity 临时输出" => "Antigravity temporary output",
+        "图形着色器缓存 · 可重新编译" => "GPU shader cache · recompilable",
+        "网络资源缓存 · 可重新下载" => "HTTP resource cache · downloadable",
+        "网络响应缓存 · 可重新下载" => "HTTP response cache · downloadable",
+        "脚本编译缓存 · 可重新生成" => "Compiled script cache · regenerable",
+        "远程目录缓存 · 可重新获取" => "Remote catalog cache · downloadable",
+        "已轮转的命令行日志" => "Rotated CLI log",
+        other => other,
+    }
 }

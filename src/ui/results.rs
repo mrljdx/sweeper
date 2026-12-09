@@ -1,3 +1,5 @@
+mod detail;
+use detail::Detail;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,9 +9,7 @@ use cpui::{Align, CursorIcon, IconName, Ui};
 use super::i18n::Lang;
 use super::visual::{Palette, empty};
 use super::{SweeperApp, Tab};
-use crate::model::{
-    ArtifactEntry, ProjectReport, ScanSnapshot, format_bytes, format_date_ymd,
-};
+use crate::model::{ArtifactEntry, ProjectReport, ScanSnapshot, format_bytes, format_date_ymd};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Order {
@@ -17,7 +17,6 @@ enum Order {
     Largest,
     Oldest,
     Newest,
-    Name,
 }
 
 #[derive(Default)]
@@ -31,17 +30,19 @@ struct Filter {
 pub(super) struct BrowseState {
     projects: Filter,
     ai: Filter,
-    global: Filter,
+    dev: super::dev_cache::Browser,
     expanded: HashSet<PathBuf>,
     initialized: bool,
     detail: Option<Detail>,
 }
 
 impl BrowseState {
+    pub(super) fn clear_ai_search(&mut self) {
+        self.ai.query.clear();
+    }
+
     pub(super) fn clear_scopes(&mut self) {
         self.projects.scope.clear();
-        self.ai.scope.clear();
-        self.global.scope.clear();
     }
 
     pub(super) fn reset_unavailable_filters(
@@ -57,18 +58,11 @@ impl BrowseState {
                     .any(|p| p.lang.label() == self.projects.scope),
                 &mut self.projects,
             ),
-            ScanCategory::Ai => (
-                snap.ai_temps
-                    .iter()
-                    .any(|a| a.tool.label() == self.ai.scope),
-                &mut self.ai,
-            ),
-            ScanCategory::Global => (
-                snap.global_caches
-                    .iter()
-                    .any(|g| g.ecosystem == self.global.scope),
-                &mut self.global,
-            ),
+            ScanCategory::Ai => {
+                self.clear_ai_search();
+                return;
+            }
+            ScanCategory::Global => return,
         };
         if !valid {
             filter.scope.clear();
@@ -79,13 +73,6 @@ impl BrowseState {
             self.initialized = !self.expanded.is_empty();
         }
     }
-}
-
-struct Detail {
-    name: String,
-    path: String,
-    meta: String,
-    copied: bool,
 }
 
 struct Group<'a> {
@@ -105,6 +92,16 @@ struct Item<'a> {
     age: Option<u64>,
 }
 
+impl Item<'_> {
+    fn source_description(&self) -> String {
+        if self.age.is_some() && self.category.starts_with(self.source) {
+            self.category.to_owned()
+        } else {
+            format!("{}  ·  {}", self.source, self.category)
+        }
+    }
+}
+
 pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
     let pal = app.palette();
     let lang = app.prefs.lang;
@@ -117,94 +114,57 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
             projects(ui, pal, lang, snap, state, &mut app.checked_paths);
         }),
         Tab::Ai => ui.key("agent-browser", |ui| {
-            let items = snap.ai_temps.iter().map(|item| Item {
-                name: &item.name,
-                path: &item.path,
-                source: lang.ai_tool(item.tool),
-                category: &item.category,
-                icon: if item.is_dir {
-                    IconName::Folder
-                } else {
-                    IconName::File
-                },
-                bytes: item.size_bytes,
-                files: item.file_count,
-                age: Some(item.days_since_modified),
+            let tool = app.ai_view.tool();
+            let items = snap
+                .ai_temps
+                .iter()
+                .filter(|item| tool.is_none_or(|t| t == item.tool))
+                .map(|item| Item {
+                    name: &item.name,
+                    path: &item.path,
+                    source: lang.ai_tool(item.tool),
+                    category: if lang.is_en() {
+                        crate::scanner::english_agent_reason(&item.category)
+                    } else {
+                        &item.category
+                    },
+                    icon: if item.is_dir {
+                        IconName::Folder
+                    } else {
+                        IconName::File
+                    },
+                    bytes: item.size_bytes,
+                    files: item.file_count,
+                    age: Some(item.days_since_modified),
+                });
+            ui.key(tool, |ui| {
+                ai_files(
+                    ui,
+                    pal,
+                    lang,
+                    items,
+                    &mut state.ai,
+                    &mut state.detail,
+                    &mut app.checked_paths,
+                )
             });
-            flat_list(
-                ui,
-                pal,
-                lang,
-                Tab::Ai,
-                items,
-                &mut state.ai,
-                &mut state.detail,
-                &mut app.checked_paths,
-            );
         }),
         Tab::Global => ui.key("global-browser", |ui| {
-            let shared_label = lang.t("共享开发缓存", "Shared Dev Cache");
-            let items = snap.global_caches.iter().map(|item| Item {
-                name: &item.name,
-                path: &item.path,
-                source: &item.ecosystem,
-                category: shared_label,
-                icon: IconName::Package,
-                bytes: item.size_bytes,
-                files: item.file_count,
-                age: None,
-            });
-            flat_list(
-                ui,
-                pal,
-                lang,
-                Tab::Global,
-                items,
-                &mut state.global,
-                &mut state.detail,
-                &mut app.checked_paths,
-            );
+            if let Some((name, path, meta)) =
+                state.dev.show(ui, pal, lang, snap, &mut app.checked_paths)
+            {
+                state.detail = Some(Detail::new(name, &path, meta));
+                ui.open_dialog("result-detail");
+            }
         }),
         _ => (),
     }
-    if let Some(detail) = &mut state.detail {
-        ui.dialog("result-detail")
-            .title(lang.t("条目详情", "Item Details"))
-            .children(|ui| {
-                ui.column().w_fill().gap(12).children(|ui| {
-                    ui.text(&detail.name)
-                        .w_fill()
-                        .font_semibold()
-                        .text_size(17)
-                        .text_color(pal.ink);
-                    ui.text(&detail.meta)
-                        .w_fill()
-                        .text_sm()
-                        .text_color(pal.muted);
-                    ui.textarea(&mut detail.path)
-                        .read_only()
-                        .multiline(4)
-                        .aria_label(lang.t("完整路径", "Full path"));
-                    ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                        if ui
-                            .button(if detail.copied {
-                                lang.t("已复制", "Copied")
-                            } else {
-                                lang.t("复制路径", "Copy Path")
-                            })
-                            .icon(IconName::Copy)
-                            .outline()
-                            .clicked()
-                        {
-                            ui.copy_text(&detail.path);
-                            detail.copied = true;
-                        }
-                        if ui.button(lang.t("完成", "Done")).primary().clicked() {
-                            ui.close_dialog("result-detail");
-                        }
-                    });
-                });
-            });
+    if ui.is_dialog_open("result-detail") {
+        if let Some(detail) = &mut state.detail {
+            detail.show(ui, lang, pal);
+        }
+    } else {
+        state.detail = None;
     }
 }
 
@@ -213,13 +173,6 @@ fn age_sorts(lang: Lang) -> [(Order, &'static str); 3] {
         (Order::Largest, lang.t("占用最大", "Largest First")),
         (Order::Oldest, lang.t("最久未更新", "Oldest First")),
         (Order::Newest, lang.t("最近更新", "Newest First")),
-    ]
-}
-
-fn name_sorts(lang: Lang) -> [(Order, &'static str); 2] {
-    [
-        (Order::Largest, lang.t("占用最大", "Largest First")),
-        (Order::Name, lang.t("按名称", "By Name")),
     ]
 }
 
@@ -421,10 +374,12 @@ fn projects(
                             .clone()
                             .all(|g| g.matches.iter().all(|a| checked.contains(&a.path)));
                         if ui
-                            .menu_item(lang.t(
-                                "勾选闲置满 14 天的匹配产物",
-                                "Select Idle Items (14+ Days)",
-                            ))
+                            .menu_item(
+                                lang.t(
+                                    "勾选闲置满 14 天的匹配产物",
+                                    "Select Idle Items (14+ Days)",
+                                ),
+                            )
                             .disabled(disabled)
                             .clicked()
                         {
@@ -603,74 +558,44 @@ fn group_row(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flat_list<'a>(
+fn ai_files<'a>(
     ui: &mut Ui<'_>,
     pal: Palette,
     lang: Lang,
-    tab: Tab,
     items: impl Iterator<Item = Item<'a>>,
     filter: &mut Filter,
     detail: &mut Option<Detail>,
     checked: &mut HashSet<PathBuf>,
 ) {
     let mut items: Vec<_> = items.collect();
-    let ai = matches!(tab, Tab::Ai);
-    if items.is_empty() {
-        if ai {
-            empty(
-                ui,
-                pal,
-                IconName::Terminal,
-                lang.t("未发现 AI 临时文件", "No AI Temp Files Found"),
-                lang.t(
-                    "可调整 AI 扫描范围或指定任务专用临时目录。",
-                    "Adjust AI scan scope or pick a custom task temp folder.",
-                ),
-            );
-        } else {
-            empty(
-                ui,
-                pal,
-                IconName::Package,
-                lang.t("未发现开发缓存", "No Dev Caches Found"),
-                lang.t(
-                    "可在扫描设置中检查共享开发缓存的扫描范围。",
-                    "Check shared dev cache settings in Scan Setup.",
-                ),
-            );
-        }
-        return;
-    }
-    let a_sorts = age_sorts(lang);
-    let n_sorts = name_sorts(lang);
-    let changed = controls(
-        ui,
-        lang,
-        filter,
-        lang.t("搜索名称或路径", "Filter by name or path"),
-        if ai {
-            lang.t("全部工具", "All Tools")
-        } else {
-            lang.t("全部生态", "All Ecosystems")
-        },
-        items.iter().map(|a| a.source),
-        if ai { &a_sorts } else { &n_sorts },
-    );
+    let hint = lang.t("搜索名称或路径", "Search names or paths");
+    let mut changed = false;
+    ui.row().w_fill().gap(8).children(|ui| {
+        changed |= ui
+            .text_input(&mut filter.query)
+            .clearable()
+            .icon(IconName::Search)
+            .placeholder(hint)
+            .aria_label(hint)
+            .changed();
+        changed |= ui
+            .select(&mut filter.order, &age_sorts(lang))
+            .w(if lang.is_en() { 136 } else { 120 })
+            .aria_label(lang.t("排序", "Sort"))
+            .changed();
+    });
     let needle = filter.query.trim().to_lowercase();
     items.retain(|item| {
-        (filter.scope.is_empty() || item.source == filter.scope)
-            && (contains(item.name, &needle)
-                || contains(item.category, &needle)
-                || contains(item.source, &needle)
-                || contains(&item.path.to_string_lossy(), &needle))
+        contains(item.name, &needle)
+            || contains(item.category, &needle)
+            || contains(item.source, &needle)
+            || contains(&item.path.to_string_lossy(), &needle)
     });
     items.sort_by(|a, b| {
         match filter.order {
             Order::Largest => b.bytes.cmp(&a.bytes),
             Order::Oldest => b.age.cmp(&a.age),
             Order::Newest => a.age.cmp(&b.age),
-            Order::Name => a.name.cmp(b.name),
         }
         .then_with(|| b.bytes.cmp(&a.bytes))
         .then_with(|| a.path.cmp(b.path))
@@ -707,14 +632,31 @@ fn flat_list<'a>(
                             set_checked(checked, item.path, all);
                         }
                     }
-                    ui.text(lang.count_items(items.len()))
-                        .font_semibold()
-                        .text_size(13)
-                        .text_color(pal.ink);
+                    let files = lang.count_files(items.iter().map(|a| a.files).sum());
+                    let bytes = format_bytes(items.iter().map(|a| a.bytes).sum());
+                    ui.text(format!(
+                        "{} · {files} · {bytes}",
+                        lang.count_items(items.len())
+                    ))
+                    .font_semibold()
+                    .text_size(13)
+                    .text_color(pal.ink);
                     ui.spacer();
-                    ui.text(format_bytes(items.iter().map(|a| a.bytes).sum()))
-                        .text_color(pal.muted)
-                        .text_size(12);
+                    if n > 0 {
+                        let selected = format_bytes(
+                            items
+                                .iter()
+                                .filter(|i| checked.contains(i.path))
+                                .map(|i| i.bytes)
+                                .sum(),
+                        );
+                        let summary = if lang.is_en() {
+                            format!("{n} selected · {selected}")
+                        } else {
+                            format!("已选 {n} 项 · {selected}")
+                        };
+                        ui.text(summary).text_color(pal.accent).text_size(12);
+                    }
                 });
             ui.separator();
             if items.is_empty() {
@@ -724,7 +666,7 @@ fn flat_list<'a>(
             let list = ui
                 .list(items.len())
                 .fill()
-                .row_height(64)
+                .row_height(76)
                 .show(|ui, index| {
                     let item = &items[index];
                     ui.key(item.path, |ui| {
@@ -736,7 +678,7 @@ fn flat_list<'a>(
             }
         });
     if reset {
-        *filter = Filter::default();
+        filter.query.clear();
     }
 }
 
@@ -750,6 +692,7 @@ fn item_row(
     detail: &mut Option<Detail>,
 ) {
     let mut selected = checked.contains(item.path);
+    let mut used_control = false;
     ui.column().fill().children(|ui| {
         let (_, row) = ui
             .row()
@@ -770,6 +713,7 @@ fn item_row(
                     .aria_label(item.name)
                     .changed()
                 {
+                    used_control = true;
                     set_checked(checked, item.path, selected);
                 }
                 ui.icon(item.icon).size(16).text_color(pal.muted);
@@ -779,16 +723,23 @@ fn item_row(
                         .text_color(pal.ink)
                         .w_fill()
                         .truncate();
-                    let subtitle = if nested {
-                        item.path.display().to_string()
-                    } else {
-                        format!("{}  ·  {}", item.source, item.category)
-                    };
-                    ui.text(subtitle)
-                        .text_size(12)
-                        .text_color(pal.muted)
+                    if item.age.is_some() && !nested {
+                        let source = item.source_description();
+                        ui.text(&source)
+                            .w_fill()
+                            .truncate()
+                            .tooltip(&source)
+                            .text_size(12)
+                            .text_color(pal.muted);
+                    }
+                    let path = item.path.display().to_string();
+                    ui.text(&path)
                         .w_fill()
-                        .truncate();
+                        .truncate()
+                        .tooltip(&path)
+                        .mono()
+                        .text_size(12)
+                        .text_color(pal.muted);
                 });
                 ui.column().w(104).gap(3).items_end().children(|ui| {
                     value(ui, pal, item.bytes);
@@ -810,25 +761,24 @@ fn item_row(
                     .tooltip(lang.t("查看完整路径", "Inspect full path"))
                     .clicked()
                 {
-                    *detail = Some(Detail {
-                        name: item.name.into(),
-                        path: item.path.display().to_string(),
-                        meta: format!(
-                            "{}  ·  {}  ·  {}  ·  {}",
-                            item.source,
-                            item.category,
+                    used_control = true;
+                    *detail = Some(Detail::new(
+                        item.name,
+                        item.path,
+                        format!(
+                            "{}  ·  {}  ·  {}",
+                            item.source_description(),
                             format_bytes(item.bytes),
                             lang.count_files(item.files)
                         ),
-                        copied: false,
-                    });
+                    ));
                     ui.open_dialog("result-detail");
                 }
             });
         if row.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row.clicked() {
+        if row.clicked() && !used_control {
             set_checked(checked, item.path, !selected);
         }
         ui.separator();

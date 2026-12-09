@@ -43,11 +43,13 @@ fn main() -> ExitCode {
             },
             Some("--ai-scratch") => match args.next() {
                 Some(path) if !path.is_empty() && !path.to_string_lossy().starts_with("--") => {
-                    options.scratch_dir = Some(PathBuf::from(path));
+                    eprintln!(
+                        "--ai-scratch 已改为自动识别。本次使用本机 AI 工具规则，忽略旧路径参数。"
+                    );
                     options.include_ai = true;
                 }
                 _ => {
-                    eprintln!("--ai-scratch 需要系统临时目录或任务子目录的路径");
+                    eprintln!("请使用 --include-ai 自动识别本机 AI 工具缓存");
                     return ExitCode::from(2);
                 }
             },
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
             Some("--include-global") => options.include_global = true,
             Some("-h" | "--help") => {
                 println!(
-                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--ai-scratch DIR] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。"
+                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -69,7 +71,7 @@ fn main() -> ExitCode {
     match scan_all(&root, options.clone(), Arc::new(ScanProgress::default())) {
         Ok(snap) => {
             println!(
-                "扫描完成 · {} · {:.1} 秒\n候选占用 {} · 已检查 {} 个文件 · 跳过 {} 处",
+                "扫描完成 · {} · {:.1} 秒\n实测占用 {} · 已检查 {} 个文件 · 跳过 {} 处",
                 snap.workspace_root.display(),
                 snap.scan_duration.as_secs_f64(),
                 format_bytes(snap.grand_total_bytes()),
@@ -88,7 +90,17 @@ fn main() -> ExitCode {
                 );
             }
             if options.include_ai {
-                println!("\nAI 临时文件 · {}", format_bytes(snap.total_ai_bytes));
+                println!(
+                    "\nAI 工具缓存 · {} · 识别到 {} 款工具",
+                    format_bytes(snap.total_ai_bytes),
+                    snap.detected_agents.len()
+                );
+                for agent in &snap.detected_agents {
+                    println!("  {}", agent.tool.label());
+                    for evidence in &agent.evidence {
+                        println!("    {}  {}", evidence.kind, evidence.path.display());
+                    }
+                }
                 for a in &snap.ai_temps {
                     println!(
                         "{}  {}  {}  {}",
@@ -100,21 +112,75 @@ fn main() -> ExitCode {
                 }
             }
             if options.include_global {
-                println!("\n开发缓存 · {}", format_bytes(snap.total_global_bytes));
-                for g in &snap.global_caches {
-                    println!(
-                        "{}  {}  {}",
-                        g.name,
-                        format_bytes(g.size_bytes),
-                        g.path.display()
-                    );
-                }
+                report_dev_caches(&snap);
             }
             ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("扫描失败 · {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_dev_caches(snapshot: &crate::model::ScanSnapshot) {
+    use crate::model::GlobalCacheEntry;
+    use crate::scanner::global::rule_for;
+    use std::collections::BTreeMap;
+
+    let mut groups = BTreeMap::<&str, Vec<&GlobalCacheEntry>>::new();
+    for item in &snapshot.global_caches {
+        let language = rule_for(&item.name)
+            .map(|r| r.language.label(false))
+            .unwrap_or(&item.ecosystem);
+        groups.entry(language).or_default().push(item);
+    }
+    for tool in &snapshot.detected_dev_tools {
+        groups.entry(tool.language.label(false)).or_default();
+    }
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|(language, items)| {
+            let bytes = items.iter().map(|item| item.size_bytes).sum::<u64>();
+            (language, items, bytes)
+        })
+        .collect();
+    groups.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    println!("\n开发缓存 · {}", format_bytes(snapshot.total_global_bytes));
+    for (language, items, bytes) in groups {
+        for tool in snapshot
+            .detected_dev_tools
+            .iter()
+            .filter(|tool| tool.language.label(false) == language && tool.unavailable)
+        {
+            println!("{language} · {} 部分位置无法计量", tool.tool);
+        }
+        if items.is_empty() {
+            println!("{language} · 已检测到工具，暂无可计量缓存");
+            continue;
+        }
+        let files: u64 = items.iter().map(|item| item.file_count).sum();
+        println!(
+            "{language} · {} · {files} 个文件 · {} 个条目",
+            format_bytes(bytes),
+            items.len()
+        );
+        for item in items {
+            let tool = rule_for(&item.name)
+                .map(|r| r.tool)
+                .unwrap_or(&item.ecosystem);
+            let policy = if item.inspect_only() {
+                " · 仅查看"
+            } else {
+                ""
+            };
+            println!(
+                "  {tool} · {} · {} · {} 个文件{policy}  {}",
+                item.name,
+                format_bytes(item.size_bytes),
+                item.file_count,
+                item.path.display()
+            );
         }
     }
 }

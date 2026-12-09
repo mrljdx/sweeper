@@ -208,67 +208,6 @@ fn skip_child(dir: &Path, name: &str, home: Option<&Path>) -> bool {
         || (Some(dir) == home && name == "Library")
 }
 
-pub(super) fn workspace_agent_files(root: &Path, progress: &ScanProgress) -> Vec<Candidate> {
-    let mut candidates = Vec::new();
-    if protected_project_root(root)
-        || root
-            .ancestors()
-            .filter_map(|p| p.file_name())
-            .any(|n| is_build_folder(&n.to_string_lossy()))
-    {
-        return candidates;
-    }
-    let home = dirs::home_dir();
-    let global_roots: Vec<_> = home
-        .iter()
-        .flat_map(|home| GLOBAL_CACHES.iter().map(|(_, _, rel)| home.join(rel)))
-        .collect();
-    let mut pending = vec![root.to_owned()];
-    #[cfg(unix)]
-    let root_device = fs::metadata(root)
-        .ok()
-        .map(|m| std::os::unix::fs::MetadataExt::dev(&m));
-    while let Some(folder) = pending.pop() {
-        if progress.cancelled() {
-            break;
-        }
-        if global_roots.iter().any(|cache| folder.starts_with(cache)) || !plain_dir(&folder) {
-            continue;
-        }
-        if let Some(source) = folder
-            .file_name()
-            .and_then(|n| agents::workspace_source(&n.to_string_lossy(), true))
-        {
-            candidates.extend(agents::direct_outputs(&folder, source, progress));
-            continue;
-        }
-        for entry in progress.entries(&folder) {
-            let Some(ft) = entry.file_type().inspect_err(|_| progress.skipped()).ok() else {
-                continue;
-            };
-            if !ft.is_dir() || ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if agents::workspace_source(&name, true).is_none()
-                && skip_child(&folder, &name, home.as_deref())
-            {
-                continue;
-            }
-            #[cfg(unix)]
-            if !entry
-                .metadata()
-                .is_ok_and(|m| Some(std::os::unix::fs::MetadataExt::dev(&m)) == root_device)
-            {
-                continue;
-            }
-            pending.push(entry.path());
-        }
-    }
-    candidates
-}
-
 fn is_build_folder(name: &str) -> bool {
     matches!(
         name,

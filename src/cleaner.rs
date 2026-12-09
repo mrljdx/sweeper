@@ -1,11 +1,12 @@
 mod stamp;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub use stamp::PathStamp;
+pub(crate) use stamp::contents::{Contents, EntryKind, SizeEntry, read_contents};
 
 use crate::model::ScanSnapshot;
 
@@ -42,7 +43,19 @@ fn recycle_with(
         .flat_map(|project| &project.artifacts)
         .map(|a| (&a.path, &a.stamp))
         .chain(snapshot.ai_temps.iter().map(|a| (&a.path, &a.stamp)))
-        .chain(snapshot.global_caches.iter().map(|a| (&a.path, &a.stamp)))
+        .chain(
+            snapshot
+                .global_caches
+                .iter()
+                .filter(|a| !a.inspect_only())
+                .map(|a| (&a.path, &a.stamp)),
+        )
+        .collect();
+    let protected: BTreeSet<_> = snapshot
+        .global_caches
+        .iter()
+        .filter(|a| a.inspect_only())
+        .map(|a| a.path.clone())
         .collect();
     let mut paths: Vec<_> = paths.iter().collect();
     paths.sort();
@@ -54,6 +67,12 @@ fn recycle_with(
         .ok()
         .and_then(|p| p.canonicalize().ok());
     for path in paths {
+        if crate::model::overlaps_path(&protected, path) {
+            report
+                .skipped
+                .push((path.clone(), "仅供查看的缓存受保护".into()));
+            continue;
+        }
         let Some(&stamp) = candidates.get(path) else {
             report
                 .skipped

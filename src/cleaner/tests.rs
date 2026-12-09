@@ -46,8 +46,9 @@ impl Fixture {
                 size_bytes,
                 file_count,
                 stamp,
-                name: "Fixture".into(),
+                name: "Cargo 压缩包".into(),
                 ecosystem: "Fixture".into(),
+                custom_location: false,
             });
         }
         snapshot
@@ -278,4 +279,22 @@ fn running_sweeper_cannot_be_recycled_with_its_build_directory() {
     assert_eq!(report.skipped.len(), 1);
     assert!(report.skipped[0].1.contains("正在运行的 Sweeper"));
     assert!(report.failed.is_empty());
+}
+
+#[test]
+fn read_only_review_cannot_be_recycled_even_if_called_directly() {
+    let f = Fixture::new();
+    let file = f.file("registry/com/example.jar");
+    let parent = f.0.join("registry");
+    for (name, custom) in [("Maven 本地仓库", false), ("npm 内容缓存", true)] {
+        let mut snapshot = f.snapshot(&[&parent, &file]);
+        snapshot.global_caches[0].name = name.into();
+        snapshot.global_caches[0].custom_location = custom;
+        let report = recycle_with(&snapshot, &[parent.clone(), file.clone()], &|_, _| {
+            panic!("read-only cache reached trash")
+        });
+        assert_eq!(report.skipped.len(), 2);
+        assert!(report.failed.is_empty() && report.moved.is_empty());
+        assert!(file.is_file());
+    }
 }

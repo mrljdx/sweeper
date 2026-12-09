@@ -25,7 +25,7 @@ impl SweeperApp {
                     ui.column().w_fill().gap(10).children(|ui| {
                         ui.row().items_center().gap(7).children(|ui| {
                             ui.icon(Icon::FolderOpen).size(15).text_color(pal.mint);
-                            ui.text(lang.t("扫描位置", "SCAN LOCATION"))
+                            ui.text(lang.t("项目扫描位置", "PROJECT LOCATION"))
                                 .text_size(12)
                                 .font_semibold()
                                 .text_color(pal.mint);
@@ -33,7 +33,7 @@ impl SweeperApp {
                         let title = name.as_deref().unwrap_or(if self.root.is_some() {
                             lang.t("已选文件夹", "Selected Folder")
                         } else {
-                            lang.t("选择扫描文件夹", "Choose Folder to Scan")
+                            lang.t("选择项目文件夹", "Choose a project folder")
                         });
                         ui.heading(title)
                             .font_bold()
@@ -143,101 +143,13 @@ impl SweeperApp {
                             Icon::Sparkle,
                             pal.blue,
                             pal.blue_tint,
-                            lang.t("AI 临时文件", "AI Temp Files"),
+                            lang.t("AI 工具缓存", "AI Caches"),
                             lang.t(
-                                "扩展到 Agent 缓存和系统临时目录，查找超过 24 小时的任务产物。",
-                                "Scan Agent caches and system temp folders for task outputs older than 24 hours.",
+                                "自动检测本机 AI 工具，查找可清理的缓存与任务文件。",
+                                "Detect local AI tools and find eligible caches and task outputs.",
                             ),
                             Some(&mut self.options.include_ai),
                         );
-                        if self.options.include_ai {
-                            ui.row()
-                                .w_fill()
-                                .pl(18)
-                                .pr(16)
-                                .pb(14)
-                                .items_center()
-                                .gap(10)
-                                .children(|ui| {
-                                    let label = self
-                                        .options
-                                        .scratch_dir
-                                        .as_ref()
-                                        .map(|p| p.display().to_string())
-                                        .unwrap_or_else(|| {
-                                            lang.t(
-                                                "可指定系统临时目录，或单独存放任务输出的子目录。",
-                                                "Optionally specify a system temp folder or a dedicated task output subfolder.",
-                                            )
-                                            .into()
-                                        });
-                                    ui.column().w_fill().children(|ui| {
-                                        ui.text(&label)
-                                            .text_sm()
-                                            .text_color(pal.muted)
-                                            .truncate()
-                                            .tooltip(&label);
-                                    });
-                                    if ui
-                                        .button(lang.t("指定目录", "Choose Folder"))
-                                        .small()
-                                        .outline()
-                                        .clicked()
-                                    {
-                                        let initial = self
-                                            .options
-                                            .scratch_dir
-                                            .clone()
-                                            .unwrap_or_else(std::env::temp_dir);
-                                        ui.show_file_dialog(
-                                            "scratch-folder",
-                                            FileDialog::open_folder()
-                                                .directory(initial)
-                                                .title(lang.t(
-                                                    "选择临时文件夹",
-                                                    "Choose Temp Folder",
-                                                )),
-                                        );
-                                    }
-                                    if self.options.scratch_dir.is_some()
-                                        && ui
-                                            .button(lang.t("移除指定目录", "Remove Folder"))
-                                            .small()
-                                            .ghost()
-                                            .icon(Icon::Close)
-                                            .icon_only()
-                                            .tooltip(lang.t("移除指定目录", "Remove Folder"))
-                                            .clicked()
-                                    {
-                                        self.options.scratch_dir = None;
-                                        self.scratch_input = None;
-                                        self.notices = None;
-                                    }
-                                });
-                            if let Some(input) = &mut self.scratch_input {
-                                let mut choice = None;
-                                let mut cancel = false;
-                                ui.row().px(16).pb(12).w_fill().gap(8).children(|ui| {
-                                    ui.text_input(input).placeholder(lang.t(
-                                        "系统临时目录或任务子目录",
-                                        "System temp directory or task subfolder",
-                                    ));
-                                    if ui.button(lang.t("使用路径", "Use Path")).clicked() {
-                                        choice = Some(PathBuf::from(&*input));
-                                    }
-                                    cancel = ui
-                                        .button(lang.t("取消", "Cancel"))
-                                        .ghost()
-                                        .clicked();
-                                });
-                                if cancel {
-                                    self.scratch_input = None;
-                                    self.notices = None;
-                                } else if let Some(path) = choice {
-                                    self.set_scratch(&path);
-                                }
-                            }
-                        }
                         ui.separator();
                         scope_row(
                             ui,
@@ -248,11 +160,16 @@ impl SweeperApp {
                             pal.ochre_tint,
                             lang.t("共享开发缓存", "Shared Dev Caches"),
                             lang.t(
-                                "扩展到当前用户的 Gradle、Cargo、Xcode 等开发工具缓存。",
-                                "Include shared user-level caches for Gradle, Cargo, Xcode, and more.",
+                                "按语言测量本机编译、依赖与下载缓存。",
+                                "Measure local build, dependency and download caches by language.",
                             ),
                             Some(&mut self.options.include_global),
                         );
+                        ui.row().w_fill().pl(70).pb(10).children(|ui| {
+                            if ui.button(lang.t("按语言浏览", "Browse by language")).small().outline().icon(Icon::Folders).clicked() {
+                                self.tab = Tab::Global;
+                            }
+                        });
                     });
             });
         });
@@ -278,11 +195,7 @@ impl SweeperApp {
                     .button(lang.t("开始扫描", "Start Scan"))
                     .icon_end(Icon::ArrowRight)
                     .primary()
-                    .disabled(
-                        self.root.is_none()
-                            || self.manual_path.is_some()
-                            || (self.options.include_ai && self.scratch_input.is_some()),
-                    )
+                    .disabled(self.root.is_none() || self.manual_path.is_some())
                     .clicked()
                 {
                     if self.checked_paths.is_empty() {

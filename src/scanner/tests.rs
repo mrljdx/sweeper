@@ -86,11 +86,12 @@ fn only_stale_scoped_agent_outputs_survive_the_scan() {
         f.file(rel, rel != "codex-probe-live.py");
     }
     let progress = ScanProgress::default();
-    let mut paths: HashSet<_> = agents::system_temps(&f.0, &progress)
-        .into_iter()
-        .filter(|c| days_since(fs::metadata(&c.path).unwrap().modified().unwrap()) >= 1)
-        .map(|c| c.path)
-        .collect();
+    let mut paths: HashSet<_> =
+        agents::system_temps(&f.0, &[AiToolKind::Codex, AiToolKind::Gemini], &progress)
+            .into_iter()
+            .filter(|c| days_since(fs::metadata(&c.path).unwrap().modified().unwrap()) >= 1)
+            .map(|c| c.path)
+            .collect();
     assert!(paths.remove(&stale) && paths.remove(&claude));
     assert!(
         !paths.contains(&nested),
@@ -99,28 +100,6 @@ fn only_stale_scoped_agent_outputs_survive_the_scan() {
     assert!(paths.is_empty());
     // Generic unmarked files in an arbitrary workspace never qualify.
     assert_eq!(projects::discover(&f.0, &progress).1.len(), 0);
-}
-
-#[test]
-fn custom_task_folder_only_offers_direct_owned_stale_outputs() {
-    let f = Fixture::new();
-    let expected = f.file("scratch/verify-layout.py", true);
-    f.file("scratch/live.log", false);
-    f.file("scratch/patch.diff", true);
-    f.file("scratch/deep/output.log", true);
-    let scratch = f.0.join("scratch");
-    let source = Source::Ai(AiToolKind::OtherAi, "指定任务目录");
-    assert_eq!(validate_scratch_dir(&scratch).unwrap(), scratch);
-    let result = agents::direct_outputs(&scratch, source, &ScanProgress::default());
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].path, expected);
-    f.file("scratch/.git/config", true);
-    assert!(validate_scratch_dir(&scratch).is_err());
-    assert!(validate_scratch_dir(&scratch.join("deep")).is_err());
-    assert_eq!(
-        validate_scratch_dir(&std::env::temp_dir()).unwrap(),
-        std::env::temp_dir().canonicalize().unwrap()
-    );
 }
 
 #[test]
@@ -137,8 +116,7 @@ fn symlinks_do_not_expand_a_scan_scope() {
         f.0.join("codex-tmp-alias.py"),
     )
     .unwrap();
-    assert!(validate_scratch_dir(&f.0.join("target")).is_err());
-    assert!(agents::system_temps(&f.0, &ScanProgress::default()).is_empty());
+    assert!(agents::system_temps(&f.0, &[AiToolKind::Codex], &ScanProgress::default()).is_empty());
     assert!(
         scan_all(&f.0, ScanOptions::default(), Arc::default())
             .unwrap()
@@ -241,26 +219,23 @@ fn ai_scan_reads_only_agent_candidates_with_or_without_workspace() {
     );
     f.file("workspace/cmake-build-debug/gemini-tmp-qa/stay.log", true);
     f.file("workspace/source.rs", false);
-    let local = f.file("workspace/tasks/.codex-tmp/check.py", true);
+    f.file("workspace/tasks/.codex-tmp/check.py", true);
     let external = f.file("tmp/claude-501/-project/tasks/run.output", true);
     let workspace = f.0.join("workspace");
     for root in [None, Some(workspace.as_path())] {
-        let snap = scan_one(ScanCategory::Ai, root, None, Arc::default(), |c, _, p| {
+        let snap = scan_one(ScanCategory::Ai, root, Arc::default(), |c, p, _| {
             assert_eq!(c, ScanCategory::Ai);
-            agents::system_temps(&f.0.join("tmp"), p)
+            agents::system_temps(&f.0.join("tmp"), &[], p)
         })
         .unwrap();
         assert!(snap.projects.is_empty() && snap.global_caches.is_empty());
-        let mut expected = HashSet::from([external.clone()]);
-        if root.is_some() {
-            expected.insert(local.clone());
-        }
+        let expected = HashSet::from([external.clone()]);
         let paths: HashSet<_> = snap.ai_temps.iter().map(|a| a.path.clone()).collect();
         assert_eq!(paths, expected);
         assert_eq!(snap.total_files_scanned, expected.len() as u64);
         assert_eq!(
             snap.metrics(ScanCategory::Ai).unwrap().workspace.as_deref(),
-            root
+            None
         );
         assert!(snap.has_category(ScanCategory::Ai));
         assert!(
@@ -270,21 +245,19 @@ fn ai_scan_reads_only_agent_candidates_with_or_without_workspace() {
 }
 
 #[test]
-fn global_scan_ignores_invalid_workspace_and_irrelevant_scratch_settings() {
+fn global_scan_ignores_invalid_workspace() {
     let f = Fixture::new();
     let cache = f.file("global/cache/archive", false);
     let missing = f.0.join("missing");
     let snap = scan_one(
         ScanCategory::Global,
         Some(&missing),
-        Some(&missing),
         Arc::default(),
-        |c, scratch, _| {
+        |c, _, _| {
             assert_eq!(c, ScanCategory::Global);
-            assert!(scratch.is_none());
             vec![Candidate {
                 path: cache.parent().unwrap().to_owned(),
-                source: Source::Global("示例缓存", "Rust"),
+                source: Source::Global("示例缓存", "Rust", false),
             }]
         },
     )
@@ -298,7 +271,7 @@ fn global_scan_ignores_invalid_workspace_and_irrelevant_scratch_settings() {
             .workspace
             .is_none()
     );
-    assert!(scan_category(ScanCategory::Projects, None, None, Arc::default()).is_err());
+    assert!(scan_category(ScanCategory::Projects, None, Arc::default()).is_err());
 }
 
 #[test]
@@ -308,9 +281,8 @@ fn category_refresh_retains_other_signatures_and_deduplicates_both_overlap_direc
     let leaf = f.file("project/target/verify.py", true);
     let independent = f.file("tmp/report.log", true);
     let root = f.0.join("project");
-    let projects =
-        scan_category(ScanCategory::Projects, Some(&root), None, Arc::default()).unwrap();
-    let ai = scan_one(ScanCategory::Ai, None, None, Arc::default(), |_, _, _| {
+    let projects = scan_category(ScanCategory::Projects, Some(&root), Arc::default()).unwrap();
+    let ai = scan_one(ScanCategory::Ai, None, Arc::default(), |_, _, _| {
         [leaf.clone(), independent.clone()]
             .into_iter()
             .map(|path| Candidate {
@@ -332,10 +304,7 @@ fn category_refresh_retains_other_signatures_and_deduplicates_both_overlap_direc
         projects.total_project_bytes + merged.ai_temps[0].size_bytes
     );
 
-    let empty = scan_one(ScanCategory::Ai, None, None, Arc::default(), |_, _, _| {
-        Vec::new()
-    })
-    .unwrap();
+    let empty = scan_one(ScanCategory::Ai, None, Arc::default(), |_, _, _| Vec::new()).unwrap();
     merged.replace_category(ScanCategory::Ai, empty);
     assert!(merged.has_category(ScanCategory::Ai) && merged.ai_temps.is_empty());
     assert_eq!(merged.total_files_scanned, projects.total_files_scanned);
@@ -350,96 +319,251 @@ fn category_refresh_retains_other_signatures_and_deduplicates_both_overlap_direc
 }
 
 #[test]
-fn accepting_a_shared_temp_root_keeps_strict_agent_rules() {
+fn shared_temp_roots_use_only_agent_specific_rules() {
     let f = Fixture::new();
     let system = f.0.join("shared");
     let direct = f.file("shared/codex-verify-result.py", true);
     f.file("shared/unrelated.log", true);
     f.file("shared/cleanup.py", true);
-    let custom = f.file("shared/task/layout.py", true);
-    f.file("shared/task/new.log", false);
-    let roots = vec![(system.clone(), system.clone())];
-    let validated = agents::validate_scratch_in(&system, &roots).unwrap();
-    let items = agents::temp_candidates(Some(&validated), &roots, &ScanProgress::default());
+    f.file("shared/task/layout.py", true);
+    let roots = vec![system.clone(), system];
+    assert!(agents::temp_candidates(&roots, &[], &ScanProgress::default()).is_empty());
+    let items = agents::temp_candidates(&roots, &[AiToolKind::Codex], &ScanProgress::default());
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].path, direct);
     assert!(matches!(items[0].source, Source::Ai(AiToolKind::Codex, _)));
+}
 
-    let child = agents::validate_scratch_in(&system.join("task"), &roots).unwrap();
-    let items = agents::temp_candidates(Some(&child), &roots, &ScanProgress::default());
-    assert_eq!(items.len(), 2);
-    assert!(items.iter().any(|item| item.path == custom
-        && matches!(item.source, Source::Ai(AiToolKind::OtherAi, "指定任务目录"))));
-    assert!(agents::validate_scratch_in(&f.0, &roots).is_err());
+fn agent_locations(f: &Fixture) -> agents::apps::Locations {
+    agents::apps::Locations {
+        home: f.0.clone(),
+        codex: f.0.join(".codex"),
+        claude: f.0.join(".claude"),
+        bin_dirs: vec![f.0.join("bin")],
+        app_dirs: vec![f.0.join("Applications")],
+        profiles: f.0.join("Library/Application Support"),
+        caches: f.0.join("Library/Caches"),
+    }
+}
+
+#[test]
+fn inventory_records_specific_evidence_even_without_disposable_files() {
+    let f = Fixture::new();
+    let bundle = f.file("Applications/Gemini.app/Contents/Info.plist", false);
+    let cli = f.file("bin/cursor", false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.file(".codex/auth.json", true);
+    f.file(".gemini/antigravity-ide/conversations/chat.json", true);
+    f.file(
+        "Library/Caches/com.google.GeminiMacOS/Gemini/user1/ChatInfo2.store",
+        true,
+    );
+    f.file(
+        "Library/Application Support/Claude-3p/IndexedDB/session.ldb",
+        true,
+    );
+    f.file(
+        "Library/Application Support/Windsurf/User/workspaceStorage/state.vscdb",
+        true,
+    );
+    let (agents, files) = agents::apps::app_sources(&agent_locations(&f), &ScanProgress::default());
+    assert!(files.is_empty());
+    let gemini = agents
+        .iter()
+        .find(|a| a.tool == AiToolKind::Gemini)
+        .unwrap();
     assert!(
-        agents::validate_scratch_in(&system.join("cleanup.py"), &roots)
-            .unwrap_err()
-            .contains("文件夹")
+        gemini
+            .evidence
+            .iter()
+            .any(|e| e.kind == "应用程序" && bundle.starts_with(&e.path))
+    );
+    assert!(
+        !gemini
+            .evidence
+            .iter()
+            .any(|e| e.path == f.0.join(".gemini"))
+    );
+    #[cfg(unix)]
+    assert!(
+        agents
+            .iter()
+            .any(|a| a.tool == AiToolKind::Cursor && a.evidence.iter().any(|e| e.path == cli))
+    );
+    for kind in [
+        AiToolKind::Antigravity,
+        AiToolKind::Claude,
+        AiToolKind::Codex,
+        AiToolKind::Windsurf,
+    ] {
+        assert!(agents.iter().any(|a| a.tool == kind));
+    }
+    // Partial refreshes preserve inventory until the AI category itself is refreshed.
+    let mut ai = scan_one(ScanCategory::Ai, None, Arc::default(), |_, _, _| Vec::new()).unwrap();
+    ai.detected_agents = agents.clone();
+    let mut combined = ScanSnapshot::default();
+    combined.replace_category(ScanCategory::Ai, ai);
+    let other = scan_one(ScanCategory::Global, None, Arc::default(), |_, _, _| {
+        Vec::new()
+    })
+    .unwrap();
+    combined.replace_category(ScanCategory::Global, other);
+    assert_eq!(combined.detected_agents, agents);
+    combined.replace_category(
+        ScanCategory::Ai,
+        scan_one(ScanCategory::Ai, None, Arc::default(), |_, _, _| Vec::new()).unwrap(),
+    );
+    assert!(combined.detected_agents.is_empty());
+}
+
+#[test]
+fn auto_caches_require_precise_layout_dormancy_and_an_unlocked_profile() {
+    let f = Fixture::new();
+    let loc = agent_locations(&f);
+    let cutoff = SystemTime::now() - Duration::from_secs(172800);
+    let profile = loc.profiles.join("Cursor");
+    for (rel, recent) in [
+        ("Cursor/Cache/Cache_Data/index", false),
+        ("Cursor/Cache/Cache_Data/0123456789abcdef_0", false),
+        ("Cursor/Code Cache/js/index", false),
+        ("Cursor/Code Cache/js/0123456789abcdef_0", true),
+        ("Cursor/GPUCache/index", false),
+        ("Cursor/GPUCache/data_0", false),
+        ("Cursor/GPUCache/workspace.json", false),
+        ("Windsurf/GPUCache/index", false),
+        ("Windsurf/GPUCache/data_0", false),
+        ("Windsurf/SingletonLock", false),
+        ("Cursor/Local Storage/chat.ldb", false),
+    ] {
+        let path = Path::new("Library/Application Support").join(rel);
+        f.file(path.to_str().unwrap(), !recent);
+    }
+    for dir in [
+        profile.join("Cache/Cache_Data"),
+        profile.join("Code Cache/js"),
+        profile.join("GPUCache"),
+        loc.profiles.join("Windsurf/GPUCache"),
+    ] {
+        File::open(dir).unwrap().set_modified(cutoff).unwrap();
+    }
+    let (agents, candidates) = agents::apps::app_sources(&loc, &ScanProgress::default());
+    assert_eq!(agents.len(), 2);
+    let snap = scan_one(ScanCategory::Ai, None, Arc::default(), |_, _, _| candidates).unwrap();
+    let allowed = profile.join("Cache/Cache_Data");
+    assert_eq!(snap.ai_temps.len(), 1);
+    assert_eq!(snap.ai_temps[0].path, allowed);
+    assert!(snap.ai_temps[0].is_dir && snap.ai_temps[0].file_count == 2);
+    assert!(!active_agent_cache(&allowed));
+    fs::write(profile.join("SingletonCookie"), b"live").unwrap();
+    assert!(active_agent_cache(&allowed));
+    assert!(
+        agents::apps::app_sources(&loc, &ScanProgress::default())
+            .1
+            .is_empty()
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn system_root_aliases_are_deduplicated_and_other_links_are_rejected() {
-    use std::os::unix::fs::symlink;
+fn agent_catalogs_and_rotated_logs_are_separate_from_credentials_and_sessions() {
     let f = Fixture::new();
-    let root = f.0.join("real");
-    let expected = f.file("real/claude-qa-probe.sh", true);
-    let child = f.file("real/custom/output.log", true);
-    let alias = f.0.join("tmp");
-    symlink(&root, &alias).unwrap();
-    symlink(&root, root.join("untrusted-link")).unwrap();
-    let roots = vec![(alias.clone(), root.clone()), (root.clone(), root.clone())];
-    for input in [&alias, &root] {
-        let normalized = agents::validate_scratch_in(input, &roots).unwrap();
-        assert_eq!(normalized, root);
-        let items = agents::temp_candidates(Some(&normalized), &roots, &ScanProgress::default());
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, expected);
-        assert_eq!(
-            agents::validate_scratch_in(&input.join("custom"), &roots).unwrap(),
-            child.parent().unwrap()
-        );
-        assert!(agents::validate_scratch_in(&input.join("untrusted-link"), &roots).is_err());
-    }
+    let codex = f.file(
+        ".codex/cache/remote_plugin_catalog/d1d1d1d1d1d1d1d1.json",
+        true,
+    );
+    let antigravity = f.file(".gemini/antigravity/log/cli-20261101_120000.log", true);
+    f.file(".codex/cache/remote_plugin_catalog/auth.json", true);
+    f.file(".claude/debug/export.credentials.txt", true);
+    f.file(".codex/tmp/writer/codex.check.token.json", true);
+    f.file(
+        ".codex/cache/remote_plugin_catalog/1111111111111111.json",
+        false,
+    );
+    f.file(".codex/plugins/d1d1d1d1d1d1d1d1.json", true);
+    f.file(".gemini/antigravity/log/latest.log", true);
+    f.file(".gemini/antigravity/brain/changes.md", true);
+    f.file(
+        "Library/Caches/com.google.GeminiMacOS/Gemini/user1/ChatInfo2.store",
+        true,
+    );
+    f.file(
+        "Library/Caches/com.google.GeminiMacOS/fsCachedData/credentials.json",
+        true,
+    );
+    let loc = agent_locations(&f);
+    let files = agents::home_temps(&loc.home, &loc.codex, &loc.claude, &ScanProgress::default());
+    assert_eq!(
+        files.into_iter().map(|c| c.path).collect::<HashSet<_>>(),
+        HashSet::from([codex, antigravity])
+    );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn macos_temp_roots_work_in_scan_options_with_their_native_and_canonical_paths() {
-    let output = std::process::Command::new("/usr/bin/getconf")
-        .arg("DARWIN_USER_TEMP_DIR")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let user_temp = PathBuf::from(std::str::from_utf8(&output.stdout).unwrap().trim_end());
-    for path in [
-        PathBuf::from("/private/tmp"),
-        PathBuf::from("/tmp"),
-        user_temp.clone(),
-        user_temp.canonicalize().unwrap(),
-    ] {
-        let canonical = path.canonicalize().unwrap();
-        assert!(is_system_temp_root(&path));
-        let snap = scan_one(
+fn orphan_task_output_appears_in_tools_only_while_verified_files_remain() {
+    let f = Fixture::new();
+    let first = f.file("claude-501/-old-project/tasks/a.output", true);
+    let second = f.file("claude-501/-old-project/tasks/b.output", true);
+    f.file("claude-501/-old-project/tasks/current.output", false);
+    f.file("claude-verify-unattributed.py", true);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &first,
+        f.0.join("claude-501/-old-project/tasks/linked.output"),
+    )
+    .unwrap();
+
+    let scan = || {
+        scan_one(
             ScanCategory::Ai,
             None,
-            Some(&path),
             Arc::default(),
-            |_, scratch, _| {
-                assert_eq!(scratch, Some(canonical.as_path()));
-                Vec::new()
+            |_, progress, evidence| {
+                assert!(evidence.detected_agents.is_empty());
+                agents::system_temps(&f.0, &[], progress)
             },
         )
-        .unwrap();
-        assert_eq!(
-            snap.metrics(ScanCategory::Ai)
-                .unwrap()
-                .scratch_dir
-                .as_deref(),
-            Some(canonical.as_path())
-        );
+        .unwrap()
+    };
+    let fresh = scan();
+    let paths: HashSet<_> = fresh.ai_temps.iter().map(|a| a.path.clone()).collect();
+    assert_eq!(paths, HashSet::from([first.clone(), second.clone()]));
+    let expected = vec![crate::model::DetectedAgent {
+        tool: AiToolKind::Claude,
+        evidence: vec![crate::model::AgentEvidence {
+            kind: "任务产物",
+            path: first.parent().unwrap().to_owned(),
+        }],
+    }];
+    assert_eq!(fresh.detected_agents, expected);
+    assert_eq!(english_agent_reason("任务产物"), "Task output");
+
+    let mut combined = ScanSnapshot::default();
+    combined.replace_category(ScanCategory::Ai, fresh.clone());
+    combined.replace_category(
+        ScanCategory::Global,
+        scan_one(ScanCategory::Global, None, Arc::default(), |_, _, _| {
+            Vec::new()
+        })
+        .unwrap(),
+    );
+    assert_eq!(combined.detected_agents, expected);
+    combined.exclude(&HashSet::from([first.clone()]));
+    assert_eq!(combined.detected_agents, expected);
+    combined.exclude(&HashSet::from([second.clone()]));
+    assert!(combined.detected_agents.is_empty());
+
+    combined.replace_category(ScanCategory::Ai, fresh);
+    for p in [first, second] {
+        File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
     }
-    assert!(!is_system_temp_root(Path::new("/")));
-    assert!(validate_scratch_dir(Path::new("/")).is_err());
+    combined.replace_category(ScanCategory::Ai, scan());
+    assert!(combined.ai_temps.is_empty() && combined.detected_agents.is_empty());
 }

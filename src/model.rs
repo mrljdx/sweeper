@@ -37,7 +37,6 @@ pub enum AiToolKind {
     Claude,
     Cursor,
     Windsurf,
-    OtherAi,
 }
 
 impl AiToolKind {
@@ -49,9 +48,25 @@ impl AiToolKind {
             Self::Claude => "Claude",
             Self::Cursor => "Cursor",
             Self::Windsurf => "Windsurf",
-            Self::OtherAi => "指定任务",
         }
     }
+}
+
+/// Read-only evidence that an agent is installed or left local data on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEvidence {
+    pub kind: &'static str,
+    pub path: PathBuf,
+}
+
+impl AgentEvidence {
+    pub(crate) const TASK_OUTPUT: &'static str = "任务产物";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedAgent {
+    pub tool: AiToolKind,
+    pub evidence: Vec<AgentEvidence>,
 }
 
 /// 单个可清理的项目构建/缓存目录
@@ -97,9 +112,17 @@ pub struct GlobalCacheEntry {
     pub stamp: crate::cleaner::PathStamp,
     pub name: String,
     pub ecosystem: String,
+    pub custom_location: bool,
     pub path: PathBuf,
     pub size_bytes: u64,
     pub file_count: u64,
+}
+
+impl GlobalCacheEntry {
+    pub fn inspect_only(&self) -> bool {
+        self.custom_location
+            || crate::scanner::global::rule_for(&self.name).is_none_or(|r| r.inspect_only)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,16 +142,12 @@ pub struct ScanMetrics {
     pub duration: Duration,
     pub finished_at: SystemTime,
     pub workspace: Option<PathBuf>,
-    pub scratch_dir: Option<PathBuf>,
     pub skipped_paths: u64,
 }
 
 impl ScanMetrics {
     fn chosen_roots(&self) -> impl Iterator<Item = &Path> {
-        self.workspace
-            .as_deref()
-            .into_iter()
-            .chain(self.scratch_dir.as_deref())
+        self.workspace.as_deref().into_iter()
     }
 }
 
@@ -139,13 +158,23 @@ pub struct ScanSnapshot {
     pub workspace_root: PathBuf,
     pub projects: Vec<ProjectReport>,
     pub ai_temps: Vec<AiTempEntry>,
+    pub detected_agents: Vec<DetectedAgent>,
     pub global_caches: Vec<GlobalCacheEntry>,
+    pub detected_dev_tools: Vec<crate::scanner::global::DetectedTool>,
     pub total_project_bytes: u64,
     pub total_ai_bytes: u64,
     pub total_global_bytes: u64,
     pub total_files_scanned: u64,
     pub scan_duration: Duration,
     pub skipped_paths: u64,
+}
+
+pub(crate) fn overlaps_path(set: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|p| set.contains(p))
+        || set
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|p| p.starts_with(path))
 }
 
 impl ScanSnapshot {
@@ -160,6 +189,14 @@ impl ScanSnapshot {
     pub fn entries_in(
         &self,
         category: ScanCategory,
+    ) -> impl Iterator<Item = (&Path, &crate::cleaner::PathStamp)> {
+        self.category_entries(category, false)
+    }
+
+    fn category_entries(
+        &self,
+        category: ScanCategory,
+        include_read_only: bool,
     ) -> impl Iterator<Item = (&Path, &crate::cleaner::PathStamp)> {
         let projects = (category == ScanCategory::Projects).then_some(&self.projects);
         let ai = (category == ScanCategory::Ai).then_some(&self.ai_temps);
@@ -178,6 +215,7 @@ impl ScanSnapshot {
                 global
                     .into_iter()
                     .flatten()
+                    .filter(move |entry| include_read_only || !entry.inspect_only())
                     .map(|a| (a.path.as_path(), &a.stamp)),
             )
     }
@@ -193,20 +231,38 @@ impl ScanSnapshot {
             .flat_map(ScanMetrics::chosen_roots)
             .flat_map(|root| root.ancestors().map(Path::to_owned))
             .collect();
-        self.exclude(&ancestors);
+        // Read-only stores take precedence if another category previously discovered
+        // build products inside them (for example an unpacked Dart package).
+        let protected: BTreeSet<_> = fresh
+            .global_caches
+            .iter()
+            .filter(|e| e.inspect_only())
+            .map(|e| e.path.clone())
+            .collect();
+        let mut removed: HashSet<PathBuf> = ancestors;
+        if !protected.is_empty() {
+            for kind in [ScanCategory::Projects, ScanCategory::Ai] {
+                removed.extend(
+                    self.entries_in(kind)
+                        .filter(|(p, _)| overlaps_path(&protected, p))
+                        .map(|(p, _)| p.to_owned()),
+                );
+            }
+        }
+        // A workspace selected inside a read-only store cannot remove the protection.
+        for entry in self.global_caches.iter().filter(|e| e.inspect_only()) {
+            removed.remove(&entry.path);
+        }
+        self.exclude(&removed);
         let existing: BTreeSet<_> = ScanCategory::ALL
             .into_iter()
             .filter(|&kind| kind != category)
-            .flat_map(|kind| self.entries_in(kind).map(|(p, _)| p.to_owned()))
+            .flat_map(|kind| self.category_entries(kind, true).map(|(p, _)| p.to_owned()))
             .collect();
         let overlaps: HashSet<_> = fresh
-            .entries_in(category)
+            .category_entries(category, true)
             .filter_map(|(path, _)| {
-                let covered = path.ancestors().any(|p| existing.contains(p));
-                let covers = existing
-                    .range(path.to_owned()..)
-                    .next()
-                    .is_some_and(|p| p.starts_with(path));
+                let overlaps_existing = overlaps_path(&existing, path);
                 let protects_root = self
                     .category_metrics
                     .iter()
@@ -215,14 +271,21 @@ impl ScanSnapshot {
                     .filter_map(|(_, m)| m.as_ref())
                     .flat_map(ScanMetrics::chosen_roots)
                     .any(|p| p.starts_with(path));
-                (covered || covers || protects_root).then(|| path.to_owned())
+                (overlaps_existing || (protects_root && !protected.contains(path)))
+                    .then(|| path.to_owned())
             })
             .collect();
         fresh.exclude(&overlaps);
         match category {
             ScanCategory::Projects => self.projects = fresh.projects,
-            ScanCategory::Ai => self.ai_temps = fresh.ai_temps,
-            ScanCategory::Global => self.global_caches = fresh.global_caches,
+            ScanCategory::Ai => {
+                self.ai_temps = fresh.ai_temps;
+                self.detected_agents = fresh.detected_agents;
+            }
+            ScanCategory::Global => {
+                self.global_caches = fresh.global_caches;
+                self.detected_dev_tools = fresh.detected_dev_tools;
+            }
         }
         let slot = category as usize;
         self.category_metrics[slot] = fresh.category_metrics[slot].take();
@@ -263,7 +326,50 @@ impl ScanSnapshot {
         self.recount();
     }
 
+    /// Installation/data markers remain valid without candidates. An orphaned task
+    /// directory identifies only its output, and only while a verified candidate remains.
+    pub(crate) fn refresh_agent_evidence(&mut self) {
+        self.detected_agents.retain_mut(|agent| {
+            agent
+                .evidence
+                .retain(|e| e.kind != AgentEvidence::TASK_OUTPUT);
+            !agent.evidence.is_empty()
+        });
+        let independent: HashSet<_> = self.detected_agents.iter().map(|a| a.tool).collect();
+        let mut seen = HashSet::new();
+        for item in &self.ai_temps {
+            if independent.contains(&item.tool) {
+                continue;
+            }
+            let path = if item.is_dir {
+                item.path.as_path()
+            } else {
+                item.path.parent().unwrap_or(&item.path)
+            };
+            if !seen.insert((item.tool, path)) {
+                continue;
+            }
+            let evidence = AgentEvidence {
+                kind: AgentEvidence::TASK_OUTPUT,
+                path: path.to_owned(),
+            };
+            if let Some(agent) = self
+                .detected_agents
+                .iter_mut()
+                .find(|a| a.tool == item.tool)
+            {
+                agent.evidence.push(evidence);
+            } else {
+                self.detected_agents.push(DetectedAgent {
+                    tool: item.tool,
+                    evidence: vec![evidence],
+                });
+            }
+        }
+    }
+
     fn recount(&mut self) {
+        self.refresh_agent_evidence();
         self.projects.retain(|p| !p.artifacts.is_empty());
         for p in &mut self.projects {
             p.total_bytes = p.artifacts.iter().map(|a| a.size_bytes).sum();

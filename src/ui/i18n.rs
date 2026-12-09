@@ -103,8 +103,6 @@ impl Lang {
             (_, AiToolKind::Claude) => "Claude",
             (_, AiToolKind::Cursor) => "Cursor",
             (_, AiToolKind::Windsurf) => "Windsurf",
-            (Self::ZhCn, AiToolKind::OtherAi) => "指定任务",
-            (Self::En, AiToolKind::OtherAi) => "Task Output",
         }
     }
 }

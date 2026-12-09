@@ -26,7 +26,7 @@ pub(super) fn info(
         ),
         ScanCategory::Ai => (
             Icon::Sparkle,
-            lang.t("AI 临时文件", "AI Temp Files"),
+            lang.t("AI 工具缓存", "AI Caches"),
             pal.blue,
             pal.blue_tint,
         ),
@@ -39,213 +39,90 @@ pub(super) fn info(
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Field {
-    Project,
-    Scratch,
-}
-
+#[derive(Default)]
 pub(super) struct ScopeForm {
-    category: ScanCategory,
     workspace: Option<PathBuf>,
-    scratch: Option<PathBuf>,
-    entry: Option<(Field, String)>,
+    entry: Option<String>,
     error: Option<String>,
 }
 
 impl ScopeForm {
-    fn set_path(&mut self, field: Field, path: &Path, lang: Lang) {
-        let result = match field {
-            Field::Project if path.is_dir() => Ok(path.to_owned()),
-            Field::Project => Err(lang
-                .t(
-                    "请选择一个可访问的项目文件夹。",
-                    "Please choose an accessible project folder.",
+    fn set_path(&mut self, path: &Path, lang: Lang) {
+        if !path.is_dir() {
+            self.entry = Some(path.display().to_string());
+            self.error = Some(
+                lang.t(
+                    "请选择可访问的项目文件夹。",
+                    "Choose an accessible project folder.",
                 )
-                .to_owned()),
-            Field::Scratch => crate::scanner::validate_scratch_dir(path),
-        };
-        match result {
-            Ok(p) => {
-                match field {
-                    Field::Project => self.workspace = Some(p),
-                    Field::Scratch => self.scratch = Some(p),
-                }
-                self.entry = None;
-                self.error = None;
-            }
-            Err(msg) => {
-                self.entry = Some((field, path.display().to_string()));
-                self.error = Some(msg);
-            }
+                .into(),
+            );
+            return;
         }
-    }
-
-    fn folder(
-        &mut self,
-        ui: &mut Ui<'_>,
-        pal: Palette,
-        lang: Lang,
-        field: Field,
-        title: &str,
-        fallback: &str,
-    ) {
-        let (current, key) = match field {
-            Field::Project => (&self.workspace, "category-project"),
-            Field::Scratch => (&self.scratch, "category-scratch"),
-        };
-        let current = current.clone();
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.text(title).font_semibold().text_color(pal.ink);
-            ui.row()
-                .w_fill()
-                .p(10)
-                .bg(pal.paper)
-                .border(1, pal.line)
-                .rounded(8)
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.icon(Icon::Folder).size(16).text_color(pal.muted);
-                    let label = current
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| fallback.to_owned());
-                    ui.column().w_fill().children(|ui| {
-                        ui.text(&label)
-                            .truncate()
-                            .text_sm()
-                            .text_color(pal.ink)
-                            .tooltip(&label);
-                    });
-                    if ui
-                        .button(lang.t("选择", "Choose"))
-                        .small()
-                        .outline()
-                        .aria_label(title)
-                        .clicked()
-                    {
-                        let mut dialog = FileDialog::open_folder().title(title);
-                        if let Some(p) = &current {
-                            dialog = dialog.directory(p);
-                        } else if field == Field::Scratch {
-                            dialog = dialog.directory(std::env::temp_dir());
-                        }
-                        ui.show_file_dialog(key, dialog);
-                    }
-                    if ui
-                        .button(lang.t("输入路径", "Enter Path"))
-                        .small()
-                        .ghost()
-                        .icon(Icon::Keyboard)
-                        .icon_only()
-                        .tooltip(lang.t("输入路径", "Type path"))
-                        .aria_label(title)
-                        .clicked()
-                    {
-                        self.entry = Some((
-                            field,
-                            current
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                        ));
-                        self.error = None;
-                    }
-                    if current.is_some()
-                        && self.category == ScanCategory::Ai
-                        && ui
-                            .button(lang.t("移除", "Remove"))
-                            .icon(Icon::Close)
-                            .icon_only()
-                            .tooltip(lang.t("移除", "Remove"))
-                            .small()
-                            .ghost()
-                            .aria_label(title)
-                            .clicked()
-                    {
-                        match field {
-                            Field::Project => self.workspace = None,
-                            Field::Scratch => self.scratch = None,
-                        }
-                        self.entry = None;
-                        self.error = None;
-                    }
-                });
-        });
-        if let Some((active, input)) = &mut self.entry
-            && *active == field
-        {
-            let mut chosen = None;
-            let mut cancel = false;
-            ui.row().w_fill().gap(6).children(|ui| {
-                ui.text_input(input)
-                    .placeholder(lang.t("输入完整文件夹路径", "Enter full folder path"))
-                    .aria_label(lang.t("分类扫描路径", "Category scan path"))
-                    .autofocus();
-                if ui.button(lang.t("使用路径", "Use")).small().clicked() {
-                    chosen = Some(PathBuf::from(input.as_str()));
-                }
-                cancel = ui.button(lang.t("取消", "Cancel")).small().ghost().clicked();
-            });
-            if let Some(path) = chosen {
-                self.set_path(field, &path, lang);
-            }
-            if cancel {
-                self.entry = None;
-                self.error = None;
-            }
-        }
+        self.workspace = Some(path.to_owned());
+        self.entry = None;
+        self.error = None;
     }
 }
 
 impl SweeperApp {
-    fn category_scope(&self, category: ScanCategory) -> ScopeForm {
-        let previous = self.snapshot.as_ref().and_then(|s| s.metrics(category));
-        let workspace = match (category, previous) {
-            (ScanCategory::Global, _) => None,
-            (_, Some(m)) => m.workspace.clone(),
-            (_, None) => self.root.clone(),
-        };
-        let scratch = match (category, previous) {
-            (ScanCategory::Ai, Some(m)) => m.scratch_dir.clone(),
-            (ScanCategory::Ai, None) => self.options.scratch_dir.clone(),
-            _ => None,
-        };
-        ScopeForm {
-            category,
-            workspace,
-            scratch,
-            entry: None,
-            error: None,
-        }
+    fn project_root(&self) -> Option<&Path> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.metrics(ScanCategory::Projects))
+            .and_then(|m| m.workspace.as_deref())
+            .or(self.root.as_deref())
     }
 
-    fn edit_scope(&mut self, ui: &mut Ui<'_>, category: ScanCategory) {
-        self.scope_form = Some(self.category_scope(category));
+    fn edit_project_scope(&mut self, ui: &mut Ui<'_>) {
+        self.scope_form = Some(ScopeForm {
+            workspace: self.project_root().map(Path::to_owned),
+            ..Default::default()
+        });
         ui.open_dialog("category-scope");
     }
 
-    fn start_category(&mut self, ui: &mut Ui<'_>, form: ScopeForm) {
+    pub(super) fn discover_visible_source(&mut self, ui: &mut Ui<'_>) {
+        let Some(category @ (ScanCategory::Global | ScanCategory::Ai)) = self.tab.category() else {
+            self.auto_scanned_page = None;
+            return;
+        };
+        if self.auto_scanned_page == Some(category) {
+            return;
+        }
+        self.auto_scanned_page = None;
+        if self.worker.is_none() {
+            self.auto_scanned_page = Some(category);
+            if !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.has_category(category))
+            {
+                self.start_category(ui, category, None);
+            }
+        }
+    }
+
+    pub(super) fn start_category(
+        &mut self,
+        ui: &mut Ui<'_>,
+        category: ScanCategory,
+        workspace: Option<PathBuf>,
+    ) {
         if self.worker.is_some() {
             return;
         }
-        let ScopeForm {
-            category,
-            workspace,
-            scratch,
-            ..
-        } = form;
         if category == ScanCategory::Projects && workspace.is_none() {
-            self.edit_scope(ui, category);
+            self.edit_project_scope(ui);
             return;
         }
         self.progress = Arc::new(ScanProgress::default());
         let progress = self.progress.clone();
         self.run_worker(ui, Job::Category(category), move || {
-            let result =
-                scan_category(category, workspace.as_deref(), scratch.as_deref(), progress);
-            Finished::Category(category, result)
+            Finished::Category(
+                category,
+                scan_category(category, workspace.as_deref(), progress),
+            )
         });
     }
 
@@ -269,7 +146,11 @@ impl SweeperApp {
                 .is_none_or(|old| updated.get(p.as_path()) == Some(&old))
         });
         self.failed.retain(|p, _| !previous.contains_key(p));
-        let count = updated.len();
+        let count = if category == ScanCategory::Global {
+            snap.global_caches.len()
+        } else {
+            updated.len()
+        };
         let existing: HashSet<_> = ScanCategory::ALL
             .into_iter()
             .flat_map(|c| snap.entries_in(c).map(|(p, _)| p))
@@ -297,7 +178,7 @@ impl SweeperApp {
             )
         } else {
             format!(
-                "{count} 项候选 · {:.1} 秒 · 跳过 {skipped} 处",
+                "{count} 个条目 · {:.1} 秒 · 跳过 {skipped} 处",
                 elapsed.as_secs_f64()
             )
         };
@@ -333,95 +214,93 @@ impl SweeperApp {
         let Some(form) = &mut self.scope_form else {
             return;
         };
-        for (field, key) in [
-            (Field::Project, "category-project"),
-            (Field::Scratch, "category-scratch"),
-        ] {
-            match ui.file_dialog_outcome(key) {
-                Some(FileDialogOutcome::Chosen([p])) => form.set_path(field, p, lang),
-                Some(FileDialogOutcome::Unavailable) => form.entry = Some((field, String::new())),
-                _ => {}
-            }
+        match ui.file_dialog_outcome("category-project") {
+            Some(FileDialogOutcome::Chosen([p])) => form.set_path(p, lang),
+            Some(FileDialogOutcome::Unavailable) => form.entry = Some(String::new()),
+            _ => {}
         }
-        let (_, label, _, _) = info(form.category, lang, pal);
         let mut apply = false;
-        let dialog_title = if lang.is_en() {
-            format!("{label} Scope")
-        } else {
-            format!("{label} 扫描范围")
-        };
         ui.dialog("category-scope")
-            .title(dialog_title)
+            .title(lang.t("项目扫描位置", "Project scan location"))
             .children(|ui| {
-                ui.column().w_fill().gap(14).children(|ui| {
-                    if form.category == ScanCategory::Ai {
-                        ui.row()
-                            .w_fill()
-                            .p(12)
-                            .items_center()
-                            .gap(10)
-                            .bg(pal.accent_tint)
-                            .rounded(10)
-                            .children(|ui| {
-                                ui.icon(Icon::ShieldCheck).text_color(pal.accent);
-                                ui.column().w_fill().gap(3).children(|ui| {
-                                    ui.text(lang.t(
-                                        "系统临时目录与 Agent 输出",
-                                        "System Temp & Agent Outputs",
-                                    ))
-                                    .font_semibold()
-                                    .text_color(pal.ink);
-                                    ui.text(lang.t(
-                                        "只列出至少 24 小时未修改的任务文件。",
-                                        "Only lists task outputs untouched for at least 24 hours.",
-                                    ))
-                                    .text_color(pal.muted)
-                                    .text_sm();
-                                });
-                            });
-                        form.folder(
-                            ui,
-                            pal,
-                            lang,
-                            Field::Scratch,
-                            lang.t("临时文件夹", "Temp Folder"),
+                ui.column().w_fill().gap(12).children(|ui| {
+                    let path = form
+                        .workspace
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| {
                             lang.t(
-                                "可选，例如 /tmp 或 /tmp/my-task",
-                                "Optional, e.g. /tmp or /tmp/my-task",
-                            ),
-                        );
-                        ui.text(lang.t(
-                            "系统临时目录按 Agent 特征识别。选择任务专用子目录还会检查其中的脚本、日志等输出。",
-                            "System temp directories are matched by Agent signatures. Picking a task subfolder also inspects scripts and logs inside.",
-                        ))
-                        .text_color(pal.muted)
-                        .text_sm();
-                        form.folder(
-                            ui,
-                            pal,
-                            lang,
-                            Field::Project,
-                            lang.t("附加项目目录", "Additional Project Folder"),
-                            lang.t(
-                                "可选，用于查找项目内的任务产物",
-                                "Optional, to find task outputs inside projects",
-                            ),
-                        );
-                    } else {
-                        form.folder(
-                            ui,
-                            pal,
-                            lang,
-                            Field::Project,
-                            lang.t("项目文件夹", "Project Folder"),
-                            lang.t(
-                                "请选择项目或包含多个项目的文件夹",
+                                "选择项目或包含多个项目的文件夹",
                                 "Choose a project or workspace folder",
-                            ),
-                        );
+                            )
+                            .into()
+                        });
+                    ui.row()
+                        .w_fill()
+                        .p(10)
+                        .gap(8)
+                        .items_center()
+                        .bg(pal.paper)
+                        .rounded(8)
+                        .children(|ui| {
+                            ui.icon(Icon::Folder).size(16).text_color(pal.muted);
+                            ui.text(&path).w_fill().truncate().tooltip(&path);
+                            if ui
+                                .button(lang.t("选择", "Choose"))
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                let mut dialog = FileDialog::open_folder()
+                                    .title(lang.t("项目文件夹", "Project folder"));
+                                if let Some(p) = &form.workspace {
+                                    dialog = dialog.directory(p);
+                                }
+                                ui.show_file_dialog("category-project", dialog);
+                            }
+                            if ui
+                                .button(lang.t("输入路径", "Enter path"))
+                                .small()
+                                .ghost()
+                                .icon(Icon::Keyboard)
+                                .icon_only()
+                                .tooltip(lang.t("手动输入项目路径", "Enter project path"))
+                                .clicked()
+                            {
+                                form.entry = Some(
+                                    form.workspace
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default(),
+                                );
+                                form.error = None;
+                            }
+                        });
+                    if let Some(input) = &mut form.entry {
+                        let mut use_path = false;
+                        let mut cancel = false;
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            ui.text_input(input)
+                                .placeholder(lang.t("项目文件夹路径", "Project folder path"))
+                                .autofocus();
+                            use_path = ui.button(lang.t("使用路径", "Use path")).small().clicked();
+                            cancel = ui
+                                .button(lang.t("取消输入", "Cancel entry"))
+                                .small()
+                                .ghost()
+                                .clicked();
+                        });
+                        if use_path {
+                            let path = PathBuf::from(input.as_str());
+                            form.set_path(&path, lang);
+                        }
+                        if cancel {
+                            form.entry = None;
+                            form.error = None;
+                        }
                     }
-                    if let Some(e) = &form.error {
-                        ui.text(e).text_sm().text_color(pal.ochre);
+                    if let Some(message) = &form.error {
+                        ui.text(message).text_sm().text_color(pal.ochre);
                     }
                     ui.separator();
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
@@ -431,20 +310,14 @@ impl SweeperApp {
                         apply = ui
                             .button(lang.t("应用并扫描", "Apply & Scan"))
                             .primary()
-                            .icon_end(Icon::ArrowRight)
-                            .disabled(
-                                form.entry.is_some()
-                                    || form.error.is_some()
-                                    || (form.category == ScanCategory::Projects
-                                        && form.workspace.is_none()),
-                            )
+                            .disabled(form.entry.is_some() || form.workspace.is_none())
                             .clicked();
                     });
                 });
             });
         if apply && let Some(form) = self.scope_form.take() {
             ui.close_dialog("category-scope");
-            self.start_category(ui, form);
+            self.start_category(ui, ScanCategory::Projects, form.workspace);
         }
     }
 
@@ -468,34 +341,34 @@ impl SweeperApp {
             .as_ref()
             .is_some_and(|w| w.kind == Job::Category(category));
         let busy = self.worker.is_some();
-        let scope = self.category_scope(category);
+        let active_tool = self.ai_view.tool().filter(|_| category == ScanCategory::Ai);
         let description = match category {
-            ScanCategory::Ai => {
-                let mut s = String::from(lang.t(
-                    "系统临时目录与 Agent 输出",
-                    "System temp & Agent outputs",
-                ));
-                if scope.scratch.is_some() {
-                    s.push_str(lang.t(" · 已指定临时文件夹", " · Custom temp folder"));
-                }
-                if scope.workspace.is_some() {
-                    s.push_str(lang.t(" · 项目目录", " · Project folder"));
-                }
-                s
-            }
-            ScanCategory::Global => lang
+            ScanCategory::Ai => lang
                 .t(
-                    "当前用户的工具链与依赖缓存",
-                    "Current user toolchain and dependency caches",
+                    "自动识别本机工具与可清理的缓存、任务文件",
+                    "Discover local AI tools, caches and task outputs",
                 )
                 .into(),
-            ScanCategory::Projects => scope
-                .workspace
-                .as_ref()
+            ScanCategory::Global => match (&last, time) {
+                (Some(finished), Some(elapsed)) => format!(
+                    "{} {finished} · {} {}",
+                    lang.t("上次扫描", "Last scan"),
+                    lang.t("耗时", "Took"),
+                    lang.duration_short(elapsed)
+                ),
+                _ => lang
+                    .t(
+                        "按语言查看工具链缓存、磁盘占用与文件明细",
+                        "Browse toolchain caches, disk usage and files by language",
+                    )
+                    .into(),
+            },
+            ScanCategory::Projects => self
+                .project_root()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| {
                     lang.t(
-                        "选择一个项目或包含多个项目的文件夹",
+                        "选择项目或包含多个项目的文件夹",
                         "Choose a project or workspace folder",
                     )
                     .into()
@@ -509,7 +382,16 @@ impl SweeperApp {
                     s.projects.iter().map(|p| p.artifacts.len()).sum(),
                     s.total_project_bytes,
                 ),
-                ScanCategory::Ai => (s.ai_temps.len(), s.total_ai_bytes),
+                ScanCategory::Ai => match active_tool {
+                    Some(tool) => s
+                        .ai_temps
+                        .iter()
+                        .filter(|e| e.tool == tool)
+                        .fold((0, 0u64), |(n, bytes), e| {
+                            (n + 1, bytes.saturating_add(e.size_bytes))
+                        }),
+                    None => (s.ai_temps.len(), s.total_ai_bytes),
+                },
                 ScanCategory::Global => (s.global_caches.len(), s.total_global_bytes),
             })
             .unwrap_or_default();
@@ -534,7 +416,7 @@ impl SweeperApp {
                             .truncate()
                             .tooltip(&description);
                     });
-                    if category != ScanCategory::Global
+                    if category == ScanCategory::Projects
                         && ui
                             .button(lang.t("调整范围", "Scope"))
                             .outline()
@@ -542,7 +424,7 @@ impl SweeperApp {
                             .disabled(busy)
                             .clicked()
                     {
-                        self.edit_scope(ui, category);
+                        self.edit_project_scope(ui);
                     }
                     let action = if scanned {
                         lang.t("重新扫描", "Rescan")
@@ -556,7 +438,10 @@ impl SweeperApp {
                         .disabled(busy)
                         .clicked()
                     {
-                        self.start_category(ui, self.category_scope(category));
+                        let workspace = (category == ScanCategory::Projects)
+                            .then(|| self.project_root().map(Path::to_owned))
+                            .flatten();
+                        self.start_category(ui, category, workspace);
                     }
                 });
 
@@ -597,7 +482,9 @@ impl SweeperApp {
                     ui.request_repaint_after(Duration::from_millis(200));
                 }
 
-                if let Some(last) = &last {
+                if let Some(last) = &last
+                    && category != ScanCategory::Global
+                {
                     ui.row()
                         .w_fill()
                         .items_center()
@@ -611,7 +498,11 @@ impl SweeperApp {
                             metric(
                                 ui,
                                 pal,
-                                lang.t("候选占用", "Candidate Size"),
+                                if active_tool.is_some() {
+                                    lang.t("此工具占用", "Tool cache size")
+                                } else {
+                                    lang.t("候选占用", "Candidate size")
+                                },
                                 &format_bytes(size),
                                 accent,
                             );
@@ -619,7 +510,11 @@ impl SweeperApp {
                             metric(
                                 ui,
                                 pal,
-                                lang.t("候选条目", "Items Found"),
+                                if active_tool.is_some() {
+                                    lang.t("此工具条目", "Items for tool")
+                                } else {
+                                    lang.t("候选条目", "Items found")
+                                },
                                 &lang.count_items(count),
                                 pal.ink,
                             );
@@ -645,10 +540,43 @@ impl SweeperApp {
                         });
                 }
 
-                if scanned && count > 0 {
+                if !scanned
+                    && busy
+                    && !working
+                    && matches!(category, ScanCategory::Ai | ScanCategory::Global)
+                {
+                    empty(
+                        ui,
+                        pal,
+                        Icon::Clock,
+                        lang.t("等待当前扫描完成", "Waiting for the current scan"),
+                        lang.t(
+                            "完成后会自动分析此分类。",
+                            "This category will be analyzed next.",
+                        ),
+                    );
+                } else if category == ScanCategory::Ai {
+                    self.ai_browser(ui, scanned, working);
+                } else if category == ScanCategory::Global && !scanned {
+                    let title = if working {
+                        lang.t("正在测量本机开发缓存", "Measuring development caches")
+                    } else {
+                        lang.t("检测开发语言缓存", "Discover development caches")
+                    };
+                    empty(
+                        ui,
+                        pal,
+                        Icon::Database,
+                        title,
+                        lang.t(
+                            "按语言识别缓存并统计目录占用和文件数。",
+                            "Measuring disk usage and file counts for each language.",
+                        ),
+                    );
+                } else if category == ScanCategory::Global || (scanned && count > 0) {
                     results::results(ui, self);
                 } else {
-                    category_empty(ui, pal, lang, category, scanned, working);
+                    project_empty(ui, pal, lang, scanned, working);
                 }
             });
     }
@@ -668,182 +596,36 @@ fn divider(ui: &mut Ui<'_>, pal: Palette) {
     ui.column().size(1, 32).bg(pal.line).children(|_| {});
 }
 
-fn category_empty(
-    ui: &mut Ui<'_>,
-    pal: Palette,
-    lang: Lang,
-    category: ScanCategory,
-    scanned: bool,
-    working: bool,
-) {
-    let (icon, label, accent, tint) = info(category, lang, pal);
-    let dark = match category {
-        ScanCategory::Ai => pal.ai_hero,
-        ScanCategory::Projects => pal.hero_bg,
-        ScanCategory::Global => pal.global_hero,
-    };
+fn project_empty(ui: &mut Ui<'_>, pal: Palette, lang: Lang, scanned: bool, working: bool) {
     let title = if working {
-        lang.t("正在检查文件", "Inspecting Files").to_owned()
+        lang.t("正在检查项目产物", "Checking build artifacts")
     } else if scanned {
-        if lang.is_en() {
-            format!("No {label} Found")
-        } else {
-            format!("未发现 {label}")
-        }
+        lang.t("未发现可清理的项目产物", "No build artifacts found")
     } else {
-        match category {
-            ScanCategory::Ai => lang.t(
-                "查看 Agent 留下的任务文件",
-                "Inspect Agent Task Outputs",
-            ),
-            ScanCategory::Projects => lang.t("查看项目的构建产物", "Inspect Build Artifacts"),
-            ScanCategory::Global => lang.t("查看共享开发缓存", "Inspect Shared Dev Caches"),
-        }
-        .to_owned()
+        lang.t("查看项目构建产物", "Find project build artifacts")
     };
-    let hint = match category {
-        ScanCategory::Ai => lang.t(
-            "查找较早的脚本、日志与验证输出，可在扫描范围中添加任务目录。",
-            "Find older scripts, logs, and verification outputs. Add custom task folders in Scope.",
-        ),
-        ScanCategory::Projects => lang.t(
-            "根据项目清单识别可重建的依赖和编译输出。",
-            "Automatically detects rebuildable dependencies and build outputs from project manifests.",
-        ),
-        ScanCategory::Global => lang.t(
-            "扫描本机开发工具存放下载包和构建缓存的位置。",
-            "Inspects local directories where developer tools store packages and build caches.",
-        ),
-    };
-    ui.scroll().fill().gap(16).children(|ui| {
-        ui.row()
-            .w_fill()
-            .items_center()
-            .px(24)
-            .py(18)
-            .gap(16)
-            .bg(dark)
-            .rounded(14)
-            .children(|ui| {
-                ui.column().w_fill().gap(7).children(|ui| {
-                    ui.heading(&title).text_size(22).text_color(pal.hero_ink);
-                    ui.text(hint).text_color(pal.hero_sub).text_size(13);
-                });
-                scan_art(ui, icon, tint, dark);
+    ui.row()
+        .w_fill()
+        .items_center()
+        .px(24)
+        .py(18)
+        .gap(12)
+        .bg(pal.hero_bg)
+        .rounded(12)
+        .children(|ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                ui.heading(title).text_size(22).text_color(pal.hero_ink);
+                ui.text(lang.t(
+                    "按项目清单识别可重新生成的依赖目录和编译输出。",
+                    "Project manifests identify generated dependencies and build outputs.",
+                ))
+                .text_size(13)
+                .text_color(pal.hero_sub);
             });
-        ui.text(lang.t("扫描来源", "Scan Sources"))
-            .text_size(14)
-            .font_semibold()
-            .text_color(pal.ink);
-        ui.column()
-            .w_fill()
-            .bg(pal.surface)
-            .rounded(12)
-            .border(1, pal.line)
-            .children(|ui| {
-                let rules = match category {
-                    ScanCategory::Ai => [
-                        (
-                            Icon::Terminal,
-                            lang.t("Agent 任务输出", "Agent Task Outputs"),
-                            lang.t(
-                                "Codex 验证脚本、Claude 后台任务和 Gemini 工具输出。",
-                                "Codex verification scripts, Claude background tasks, and Gemini tool outputs.",
-                            ),
-                        ),
-                        (
-                            Icon::Clock,
-                            lang.t("系统临时文件", "System Temp Files"),
-                            lang.t(
-                                "按工具名称和用途识别，保留最近 24 小时修改的文件。",
-                                "Matched by tool signature while preserving files modified in the last 24 hours.",
-                            ),
-                        ),
-                        (
-                            Icon::FolderPlus,
-                            lang.t("指定临时文件夹", "Custom Temp Folder"),
-                            lang.t(
-                                "可选择系统临时目录，或选择任务子目录来识别自定义名称的输出。",
-                                "Pick a system temp folder or dedicated task directory for custom outputs.",
-                            ),
-                        ),
-                    ],
-                    ScanCategory::Projects => [
-                        (
-                            Icon::Folders,
-                            lang.t("项目清单", "Project Manifests"),
-                            lang.t(
-                                "识别 Cargo、Gradle、Node、Python 等项目。",
-                                "Recognizes Cargo, Gradle, KMP, Node, Swift, and Python projects.",
-                            ),
-                        ),
-                        (
-                            Icon::Package,
-                            lang.t("依赖与构建目录", "Dependencies & Build Outputs"),
-                            lang.t(
-                                "按项目类型查找可重新生成的依赖、编译输出与缓存。",
-                                "Locates rebuildable dependencies, compiled artifacts, and local caches.",
-                            ),
-                        ),
-                        (
-                            Icon::ShieldCheck,
-                            lang.t("源码保护", "Source Protection"),
-                            lang.t(
-                                "含版本库的目录、符号链接目标不会作为整体清理。",
-                                "Directories containing VCS metadata or symlink targets are never swept wholesale.",
-                            ),
-                        ),
-                    ],
-                    ScanCategory::Global => [
-                        (
-                            Icon::Database,
-                            lang.t("依赖下载", "Package Downloads"),
-                            lang.t(
-                                "Gradle、Cargo、npm、CocoaPods 等工具的共享缓存。",
-                                "Shared package caches for Gradle, Cargo, npm, CocoaPods, and more.",
-                            ),
-                        ),
-                        (
-                            Icon::Layers,
-                            lang.t("编译缓存", "Build Caches"),
-                            lang.t(
-                                "检查 Xcode DerivedData 和 Kotlin/Native 等构建缓存。",
-                                "Checks Xcode DerivedData, Kotlin/Native toolchains, and local build caches.",
-                            ),
-                        ),
-                        (
-                            Icon::ShieldCheck,
-                            lang.t("当前用户范围", "User-Scoped"),
-                            lang.t(
-                                "扫描已知工具缓存位置，清理前可以逐项复核。",
-                                "Scans known user cache locations with full per-item review before cleaning.",
-                            ),
-                        ),
-                    ],
-                };
-                for (index, (icon, name, hint)) in rules.into_iter().enumerate() {
-                    if index > 0 {
-                        ui.separator();
-                    }
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .px(16)
-                        .py(13)
-                        .gap(12)
-                        .children(|ui| {
-                            tile(ui, icon, accent, tint, 36);
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text(name).font_medium().text_color(pal.ink);
-                                ui.text(hint).text_sm().text_color(pal.muted);
-                            });
-                        });
-                }
-            });
-    });
+            scan_art(ui, Icon::Folders, pal.accent_tint, pal.hero_bg);
+        });
 }
 
-// A stack of inventory sheets, rendered in the same palette as the current category.
 fn scan_art(ui: &mut Ui<'_>, icon: Icon, tint: Color, base: Color) {
     use cpui::Rect;
     ui.canvas(142, 88).paint(|p| {

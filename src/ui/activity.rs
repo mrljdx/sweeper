@@ -579,10 +579,7 @@ fn stat(
         .children(|ui| {
             ui.row().items_center().gap(7).children(|ui| {
                 ui.icon(icon).size(15).text_color(color);
-                ui.text(label)
-                    .text_sm()
-                    .font_medium()
-                    .text_color(pal.ink);
+                ui.text(label).text_sm().font_medium().text_color(pal.ink);
             });
             ui.text(format_bytes(bytes))
                 .font_bold()

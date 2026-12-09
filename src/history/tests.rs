@@ -48,6 +48,7 @@ fn successes_use_reviewed_measurements_and_failures_contribute_no_bytes() {
             stamp,
             name: name.into(),
             ecosystem: "test".into(),
+            custom_location: false,
             path,
             size_bytes,
             file_count,

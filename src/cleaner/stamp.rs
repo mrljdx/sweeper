@@ -1,3 +1,5 @@
+pub(super) mod contents;
+
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
@@ -61,8 +63,11 @@ impl PathStamp {
         if self.path != path {
             return Err(invalid("路径与扫描记录不符，请重新扫描"));
         }
+        if crate::scanner::active_agent_cache(path) {
+            return Err(invalid("应用正在使用此缓存，请关闭应用后重新扫描"));
+        }
         let (current, _, _) = Self::inspect(path, &|_, _| true)?;
-        if current != *self {
+        if current != *self || crate::scanner::active_agent_cache(path) {
             return Err(invalid("扫描后内容已变更，请重新扫描"));
         }
         Ok(self.is_dir)

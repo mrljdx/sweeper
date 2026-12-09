@@ -18,10 +18,8 @@ pub(super) struct Palette {
     pub(super) mint: Color,
     pub(super) blue: Color,
     pub(super) blue_tint: Color,
-    pub(super) ai_hero: Color,
     pub(super) ochre: Color,
     pub(super) ochre_tint: Color,
-    pub(super) global_hero: Color,
 }
 
 impl Palette {
@@ -43,10 +41,8 @@ impl Palette {
             mint: Color::hex(0xa8e6b8),
             blue: Color::hex(0x0a66c2),
             blue_tint: Color::hex(0xe8f1fb),
-            ai_hero: Color::hex(0x1b3654),
             ochre: Color::hex(0xa65f14),
             ochre_tint: Color::hex(0xfbf1e4),
-            global_hero: Color::hex(0x4b3823),
         }
     }
 
@@ -68,19 +64,13 @@ impl Palette {
             mint: Color::hex(0x7ee0ae),
             blue: Color::hex(0x52a8ff),
             blue_tint: Color::hex(0x1a2c3e),
-            ai_hero: Color::hex(0x16293d),
             ochre: Color::hex(0xf0a64c),
             ochre_tint: Color::hex(0x332719),
-            global_hero: Color::hex(0x302418),
         }
     }
 
     pub(super) fn for_mode(dark: bool) -> Self {
-        if dark {
-            Self::dark()
-        } else {
-            Self::light()
-        }
+        if dark { Self::dark() } else { Self::light() }
     }
 
     pub(super) fn to_theme(self) -> Theme {
@@ -129,23 +119,6 @@ pub(super) fn mark(ui: &mut Ui<'_>, size: i32) {
             .expect("bundled Sweeper icon")
     });
     ui.image(icon).size(size, size);
-}
-
-/// Apple SF Symbols 风格的侧边栏收起/展开图标
-pub(super) fn sidebar_toggle_icon(ui: &mut Ui<'_>, collapsed: bool, color: Color) {
-    ui.canvas(18, 16).paint(|p| {
-        let stroke = 1.4;
-        p.line((2.5, 1.5), (15.5, 1.5), stroke, color);
-        p.line((2.5, 14.5), (15.5, 14.5), stroke, color);
-        p.line((1.5, 2.5), (1.5, 13.5), stroke, color);
-        p.line((16.5, 2.5), (16.5, 13.5), stroke, color);
-        p.line((6.5, 1.5), (6.5, 14.5), stroke, color);
-        if !collapsed {
-            p.line((3.2, 5.0), (5.0, 5.0), 1.3, color);
-            p.line((3.2, 8.0), (5.0, 8.0), 1.3, color);
-            p.line((3.2, 11.0), (5.0, 11.0), 1.3, color);
-        }
-    });
 }
 
 pub(super) fn tile(ui: &mut Ui<'_>, icon: IconName, color: Color, background: Color, size: i32) {

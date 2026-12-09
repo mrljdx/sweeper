@@ -1,14 +1,15 @@
 mod agents;
+pub mod global;
 mod projects;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use rayon::prelude::*;
@@ -20,14 +21,12 @@ use crate::model::{
 
 pub use crate::model::ScanCategory;
 use crate::model::ScanMetrics;
-use agents::is_system_temp_root;
-pub use agents::validate_scratch_dir;
+pub use agents::{active_agent_cache, english_agent_reason};
 
 #[derive(Clone, Default)]
 pub struct ScanOptions {
     pub include_ai: bool,
     pub include_global: bool,
-    pub scratch_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -72,7 +71,13 @@ impl ScanProgress {
 enum Source {
     Project(usize),
     Ai(AiToolKind, &'static str),
-    Global(&'static str, &'static str),
+    Global(&'static str, &'static str, bool),
+}
+
+impl Source {
+    fn inspect_only(self) -> bool {
+        matches!(self, Self::Global(name, _, custom) if custom || global::rule_for(name).is_none_or(|r| r.inspect_only))
+    }
 }
 
 struct Candidate {
@@ -85,12 +90,6 @@ pub fn scan_all(
     options: ScanOptions,
     progress: Arc<ScanProgress>,
 ) -> Result<ScanSnapshot, String> {
-    let scratch = options
-        .scratch_dir
-        .as_deref()
-        .filter(|_| options.include_ai)
-        .map(validate_scratch_dir)
-        .transpose()?;
     let mut combined = ScanSnapshot::default();
     for category in ScanCategory::ALL {
         if (category == ScanCategory::Ai && !options.include_ai)
@@ -100,8 +99,7 @@ pub fn scan_all(
         }
         let fresh = scan_category(
             category,
-            Some(root),
-            scratch.as_deref(),
+            (category == ScanCategory::Projects).then_some(root),
             Arc::clone(&progress),
         )?;
         combined.replace_category(category, fresh);
@@ -112,17 +110,15 @@ pub fn scan_all(
 pub fn scan_category(
     category: ScanCategory,
     workspace: Option<&Path>,
-    scratch_dir: Option<&Path>,
     progress: Arc<ScanProgress>,
 ) -> Result<ScanSnapshot, String> {
     scan_one(
         category,
         workspace,
-        scratch_dir,
         progress,
-        |kind, scratch, progress| match kind {
-            ScanCategory::Ai => agents::discover(scratch, progress),
-            ScanCategory::Global => global_candidates(),
+        |kind, progress, inventory| match kind {
+            ScanCategory::Ai => agents::discover(progress, &mut inventory.detected_agents),
+            ScanCategory::Global => global::candidates(progress, &mut inventory.detected_dev_tools),
             ScanCategory::Projects => unreachable!("project discovery uses the chosen folder"),
         },
     )
@@ -131,9 +127,8 @@ pub fn scan_category(
 fn scan_one(
     category: ScanCategory,
     workspace: Option<&Path>,
-    scratch_dir: Option<&Path>,
     progress: Arc<ScanProgress>,
-    discover_external: impl FnOnce(ScanCategory, Option<&Path>, &ScanProgress) -> Vec<Candidate>,
+    discover_external: impl FnOnce(ScanCategory, &ScanProgress, &mut ScanSnapshot) -> Vec<Candidate>,
 ) -> Result<ScanSnapshot, String> {
     if progress.cancelled() {
         return Err("扫描已取消".into());
@@ -142,7 +137,7 @@ fn scan_one(
     let initial_files = progress.files_scanned.load(Ordering::Relaxed);
     let initial_skipped = progress.skipped.load(Ordering::Relaxed);
     let root = workspace
-        .filter(|_| category != ScanCategory::Global)
+        .filter(|_| category == ScanCategory::Projects)
         .map(|path| {
             let root = path
                 .canonicalize()
@@ -152,31 +147,32 @@ fn scan_one(
             Ok::<_, String>(root)
         })
         .transpose()?;
-    let scratch = scratch_dir
-        .filter(|_| category == ScanCategory::Ai)
-        .map(validate_scratch_dir)
-        .transpose()?;
+    let mut snap = ScanSnapshot {
+        workspace_root: root.clone().unwrap_or_default(),
+        ..Default::default()
+    };
     let (mut projects, mut candidates) = match category {
         ScanCategory::Projects => {
             projects::discover(root.as_deref().ok_or("请选择项目文件夹")?, &progress)
         }
-        ScanCategory::Ai => {
-            let mut files = discover_external(category, scratch.as_deref(), &progress);
-            if let Some(root) = root.as_deref().filter(|p| !is_system_temp_root(p)) {
-                files.extend(projects::workspace_agent_files(root, &progress));
-            }
-            (Vec::new(), files)
-        }
-        ScanCategory::Global => (Vec::new(), discover_external(category, None, &progress)),
+        ScanCategory::Ai | ScanCategory::Global => (
+            Vec::new(),
+            discover_external(category, &progress, &mut snap),
+        ),
     };
 
     // A real path can occur under multiple enabled scopes (e.g. a workspace inside /tmp).
     // Keep only disjoint candidates, and never enqueue the chosen folder or an ancestor.
     candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    let protected: BTreeSet<_> = candidates
+        .iter()
+        .filter(|c| c.source.inspect_only())
+        .map(|c| c.path.clone())
+        .collect();
     let mut retained = HashSet::new();
     candidates.retain(|c| {
-        if root.as_ref().is_some_and(|p| p.starts_with(&c.path))
-            || scratch.as_ref().is_some_and(|p| p.starts_with(&c.path))
+        if (!c.source.inspect_only() && crate::model::overlaps_path(&protected, &c.path))
+            || root.as_ref().is_some_and(|p| p.starts_with(&c.path))
             || c.path
                 .ancestors()
                 .any(|ancestor| retained.contains(ancestor))
@@ -185,6 +181,7 @@ fn scan_one(
         }
         retained.insert(c.path.clone())
     });
+    let mut incomplete = Mutex::new(HashSet::new());
     let measurements: Vec<_> = candidates
         .into_par_iter()
         .filter_map(|c| {
@@ -202,6 +199,14 @@ fn scan_one(
                 Ok((stamp, bytes, files)) if files > 0 => Some((c, stamp, bytes, files)),
                 Ok(_) => None,
                 Err(_) => {
+                    if let Source::Global(name, _, _) = c.source
+                        && let Some(rule) = global::rule_for(name)
+                    {
+                        incomplete
+                            .lock()
+                            .unwrap()
+                            .insert((rule.language, rule.tool));
+                    }
                     progress.skipped();
                     None
                 }
@@ -212,10 +217,12 @@ fn scan_one(
     if progress.cancelled() {
         return Err("扫描已取消".into());
     }
-    let mut snap = ScanSnapshot {
-        workspace_root: root.clone().unwrap_or_default(),
-        ..Default::default()
-    };
+    for tool in &mut snap.detected_dev_tools {
+        tool.unavailable |= incomplete
+            .get_mut()
+            .unwrap()
+            .contains(&(tool.language, tool.tool));
+    }
     for (candidate, stamp, size_bytes, file_count) in measurements {
         let path = candidate.path;
         let modified = stamp.latest_modified();
@@ -258,14 +265,17 @@ fn scan_one(
                     });
                 }
             }
-            Source::Global(name, ecosystem) => snap.global_caches.push(GlobalCacheEntry {
-                name: name.into(),
-                ecosystem: ecosystem.into(),
-                path,
-                size_bytes,
-                file_count,
-                stamp,
-            }),
+            Source::Global(name, ecosystem, custom_location) => {
+                snap.global_caches.push(GlobalCacheEntry {
+                    name: name.into(),
+                    ecosystem: ecosystem.into(),
+                    custom_location,
+                    path,
+                    size_bytes,
+                    file_count,
+                    stamp,
+                })
+            }
         }
     }
     projects.retain(|p| !p.artifacts.is_empty());
@@ -311,8 +321,8 @@ fn scan_one(
         duration: snap.scan_duration,
         finished_at: SystemTime::now(),
         workspace: root,
-        scratch_dir: scratch,
     });
+    snap.refresh_agent_evidence();
     Ok(snap)
 }
 
@@ -331,52 +341,3 @@ fn plain_dir(path: &Path) -> bool {
         && path.canonicalize().is_ok_and(|p| p == path)
         && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.is_symlink())
 }
-
-fn global_candidates() -> Vec<Candidate> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    GLOBAL_CACHES
-        .iter()
-        .copied()
-        .filter_map(|(name, eco, rel)| {
-            let path = home.join(rel);
-            plain_dir(&path).then_some(Candidate {
-                path,
-                source: Source::Global(name, eco),
-            })
-        })
-        .collect()
-}
-
-const GLOBAL_CACHES: &[(&str, &str, &str)] = &[
-    (
-        "Xcode DerivedData",
-        "Swift/iOS",
-        "Library/Developer/Xcode/DerivedData",
-    ),
-    ("Gradle 构建缓存", "Gradle", ".gradle/caches/build-cache-1"),
-    (
-        "Gradle 依赖下载",
-        "Gradle",
-        ".gradle/caches/modules-2/files-2.1",
-    ),
-    ("Gradle Wrapper 发行包", "Gradle", ".gradle/wrapper/dists"),
-    ("Kotlin/Native 编译缓存", "Kotlin/KMP", ".konan/cache"),
-    (
-        "Kotlin/Native 依赖下载缓存",
-        "Kotlin/KMP",
-        ".konan/dependencies/cache",
-    ),
-    ("Cargo 压缩包", "Rust", ".cargo/registry/cache"),
-    ("Cargo 依赖源码缓存", "Rust", ".cargo/registry/src"),
-    ("Rustup 下载", "Rust", ".rustup/downloads"),
-    ("CocoaPods 下载", "Swift/iOS", "Library/Caches/CocoaPods"),
-    (
-        "Homebrew 下载",
-        "macOS",
-        "Library/Caches/Homebrew/downloads",
-    ),
-    ("npm 内容缓存", "Node/Web", ".npm/_cacache"),
-    ("pnpm 内容存储", "Node/Web", "Library/pnpm/store"),
-];
