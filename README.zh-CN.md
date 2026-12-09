@@ -6,6 +6,12 @@ Sweeper 是用 Rust 编写的桌面清理工具，用于查看项目构建产物
 
 ![Sweeper 按语言列出缓存的实测大小与文件数，并分别统计可清理和仅供查看的占用](docs/images/dev-caches-zh.png)
 
+## 在 macOS 上安装
+
+从 [GitHub Releases](https://github.com/mrljdx/sweeper/releases/latest) 下载对应的 DMG。Apple 芯片选 `arm64`，Intel 芯片选 `x86_64`。打开磁盘映像，将 **Sweeper** 拖入 **Applications（应用程序）** 即可。两个版本均面向 macOS 13 及更高版本。
+
+每次发布都附带 `SHA256SUMS`。可用 `shasum -a 256` 计算所下载 DMG 的摘要，与对应文件名的记录比对。应用使用 ad hoc 签名，未经 Apple 公证，首次启动时 macOS 可能要求手动确认。[Apple 关于打开下载应用的说明](https://support.apple.com/zh-cn/102445)
+
 ## 扫描范围
 
 | 来源 | 扫描位置与识别规则 |
@@ -33,6 +39,10 @@ cargo build --release --locked
 bash scripts/package-macos.sh
 open target/release/Sweeper.app
 ```
+
+如需生成适用于当前 Mac 的压缩安装包，运行 `bash scripts/package-macos.sh --dmg`，产物位于 `target/dist/`。为另一种架构打包时，先用 `rustup target add` 安装对应目标，再用 `--dmg --target` 指定同一个目标。Apple 芯片对应 `aarch64-apple-darwin`，Intel 对应 `x86_64-apple-darwin`。
+
+[发布工作流](.github/workflows/release-macos.yml) 会构建两种架构。推送与 Cargo 包版本一致的标签（例如 `v0.2.0`）时，工作流会将两个 DMG 和校验清单发布到 GitHub Releases。也可手动运行工作流，下载构建产物。
 
 macOS 应用包面向 macOS 13 及更高版本。Linux 桌面界面需要图形会话，移入回收站需要系统提供 `gio trash`。仓库提供 macOS 打包脚本。Windows 目前没有清理后端。
 

@@ -1,0 +1,15 @@
+accesskit 0.25.2
+Source: https://github.com/AccessKit/accesskit/tree/f3026222559c7f5f46d8f25cb7404de68eb149f0/accesskit
+
+Copyright 2021 The AccessKit Authors. All rights reserved.
+Copyright 2023 The AccessKit Authors. All rights reserved.
+
+AccessKit's original code is available under MIT or Apache-2.0.
+
+src/lib.rs derives from Chromium's accessibility abstraction.
+Copyright 2018 The Chromium Authors. All rights reserved.
+The Chromium terms are reproduced in LICENSE.chromium.
+
+src/geometry.rs derives from kurbo.
+Copyright 2018 The kurbo Authors.
+The source header licenses this code under MIT or Apache-2.0.

@@ -1,0 +1,8 @@
+accesskit_winit 0.34.3
+Source: https://github.com/AccessKit/accesskit/tree/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/adapters/winit
+
+Copyright 2022 The AccessKit Authors. All rights reserved.
+Copyright 2025 The AccessKit Authors. All rights reserved.
+Copyright 2026 The AccessKit Authors. All rights reserved.
+
+This crate is licensed under Apache-2.0.

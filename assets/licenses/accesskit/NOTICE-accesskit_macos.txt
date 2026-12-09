@@ -1,0 +1,15 @@
+accesskit_macos 0.27.3
+Source: https://github.com/AccessKit/accesskit/tree/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/adapters/macos
+
+Copyright 2022 The AccessKit Authors. All rights reserved.
+Copyright 2023 The AccessKit Authors. All rights reserved.
+
+AccessKit's original code is available under MIT or Apache-2.0.
+
+src/node.rs derives from Chromium's accessibility abstraction.
+Copyright 2018 The Chromium Authors. All rights reserved.
+The Chromium terms are reproduced in LICENSE.chromium.
+
+The downcast_ref implementation in src/node.rs derives from objc2.
+Parts of src/patch.rs are copied and adapted from objc2.
+The objc2 MIT notice accompanies this component.

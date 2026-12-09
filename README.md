@@ -6,6 +6,12 @@ Sweeper is a Rust desktop app for finding disk space used by build artifacts, sh
 
 ![Sweeper showing cache sizes and file counts by language, with separate totals for selectable and inspect-only items](docs/images/dev-caches-en.png)
 
+## Install on macOS
+
+Download the DMG for your Mac from [GitHub Releases](https://github.com/mrljdx/sweeper/releases/latest). Choose `arm64` for Apple silicon or `x86_64` for Intel. Open the disk image and drag **Sweeper** into **Applications**. Both builds target macOS 13 or later.
+
+Each release includes `SHA256SUMS`. Run `shasum -a 256` on your downloaded DMG and compare the result with the matching entry. The app has an ad hoc signature and has not been notarized by Apple, so Gatekeeper may ask you to approve the first launch. [Apple’s guide to opening downloaded apps](https://support.apple.com/en-us/102445)
+
 ## What gets scanned
 
 | Source | Scope and examples |
@@ -33,6 +39,10 @@ To build a macOS app for Finder and the Dock, run the packaging script. It uses 
 bash scripts/package-macos.sh
 open target/release/Sweeper.app
 ```
+
+To create a compressed, shareable disk image for your Mac, run `bash scripts/package-macos.sh --dmg`. The script writes it to `target/dist/`. To build for a different Mac, install the Rust target with `rustup target add` and pass the same target triple to `--dmg --target` (either `aarch64-apple-darwin` or `x86_64-apple-darwin`).
+
+The [release workflow](.github/workflows/release-macos.yml) builds both architectures. Pushing a version tag that matches the Cargo package version (for example, `v0.2.0`) publishes both disk images and their checksums to GitHub Releases. Running the workflow manually produces downloadable build artifacts.
 
 The macOS bundle targets macOS 13 or newer. On Linux, the GUI needs a graphical session and moving items to Trash requires `gio trash`. The project supplies a packaging script for macOS. Windows has no cleanup backend.
 
