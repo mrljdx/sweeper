@@ -147,10 +147,15 @@ jobs:
           intel="Sweeper-$VERSION-macos-x86_64.dmg"
           sha256sum -- "$arm" "$intel" | diff -u SHA256SUMS -
 
-          # A tag could have moved while the two builds were running.
-          remote_commit=$(gh api "repos/$GH_REPO/commits/tags%2F$tag" --jq .sha)
-          if [[ "$remote_commit" != "$COMMIT" ]]; then
-            echo "::error::The release tag no longer points to the packaged commit."
+          # Lightweight tags point to commits. Annotated tags point to Git tag
+          # objects, which can themselves point to another tag.
+          object_query='.object | [.type, .sha] | join(" ")'
+          object=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq "$object_query")
+          while [[ $object == "tag "* ]]; do
+            object=$(gh api "repos/$GH_REPO/git/tags/${object#tag }" --jq "$object_query")
+          done
+          if [[ $object != "commit $COMMIT" ]]; then
+            echo "::error::Expected $tag at commit $COMMIT, found $object."
             exit 1
           fi
 
