@@ -19,6 +19,7 @@ use std::os::unix::fs::MetadataExt;
 pub struct PathStamp {
     path: PathBuf,
     is_dir: bool,
+    allow_vcs: bool,
     tree: Tree,
 }
 
@@ -35,12 +36,27 @@ impl PathStamp {
         path: &Path,
         on_files: &(impl Fn(u64, u64) -> bool + Sync),
     ) -> io::Result<(Self, u64, u64)> {
-        let root_meta = check_path(path)?;
+        Self::inspect_inner(path, false, on_files)
+    }
+
+    pub(crate) fn inspect_backup(
+        path: &Path,
+        on_files: &(impl Fn(u64, u64) -> bool + Sync),
+    ) -> io::Result<(Self, u64, u64)> {
+        Self::inspect_inner(path, true, on_files)
+    }
+
+    fn inspect_inner(
+        path: &Path,
+        allow_vcs: bool,
+        on_files: &(impl Fn(u64, u64) -> bool + Sync),
+    ) -> io::Result<(Self, u64, u64)> {
+        let root_meta = check_path(path, allow_vcs)?;
         let before = metadata_digest(&root_meta)?;
         let parent = path.parent().ok_or_else(|| invalid("卷根目录受保护"))?;
         let parent_metadata = fs::metadata(parent)?;
-        let tree = inspect_entry(path, &parent_metadata, 0, on_files)?;
-        if metadata_digest(&check_path(path)?)? != before {
+        let tree = inspect_entry(path, &parent_metadata, 0, allow_vcs, on_files)?;
+        if metadata_digest(&check_path(path, allow_vcs)?)? != before {
             return Err(invalid("读取期间目标发生变化，请重新扫描"));
         }
         let (bytes, files) = (tree.bytes, tree.files);
@@ -48,6 +64,7 @@ impl PathStamp {
             Self {
                 path: path.to_owned(),
                 is_dir: root_meta.is_dir(),
+                allow_vcs,
                 tree,
             },
             bytes,
@@ -63,6 +80,10 @@ impl PathStamp {
         self.tree.bytes
     }
 
+    pub(crate) fn allows_vcs(&self) -> bool {
+        self.allow_vcs
+    }
+
     pub(super) fn verify(&self, path: &Path) -> io::Result<bool> {
         if self.path != path {
             return Err(invalid("路径与扫描记录不符，请重新扫描"));
@@ -70,7 +91,7 @@ impl PathStamp {
         if crate::scanner::active_agent_cache(path) {
             return Err(invalid("应用正在使用此缓存，请关闭应用后重新扫描"));
         }
-        let (current, _, _) = Self::inspect(path, &|_, _| true)?;
+        let (current, _, _) = Self::inspect_inner(path, self.allow_vcs, &|_, _| true)?;
         if current != *self || crate::scanner::active_agent_cache(path) {
             return Err(invalid("扫描后内容已变更，请重新扫描"));
         }
@@ -88,7 +109,7 @@ fn version_control_marker(name: &OsStr) -> bool {
         .any(|marker| name.eq_ignore_ascii_case(marker))
 }
 
-fn check_path(path: &Path) -> io::Result<Metadata> {
+fn check_path(path: &Path, allow_vcs: bool) -> io::Result<Metadata> {
     if !path.is_absolute() || fs::canonicalize(path)? != path {
         return Err(invalid("路径包含符号链接或已改变"));
     }
@@ -96,7 +117,7 @@ fn check_path(path: &Path) -> io::Result<Metadata> {
     if !(meta.is_dir() || meta.is_file()) || is_link(&meta) {
         return Err(invalid("跳过链接和特殊文件"));
     }
-    if path.iter().any(version_control_marker) {
+    if !allow_vcs && path.iter().any(version_control_marker) {
         return Err(invalid("版本库元数据受保护"));
     }
     Ok(meta)
@@ -192,6 +213,7 @@ fn inspect_entry(
     path: &Path,
     parent_meta: &Metadata,
     depth: usize,
+    allow_vcs: bool,
     on_files: &(impl Fn(u64, u64) -> bool + Sync),
 ) -> io::Result<Tree> {
     progress(on_files(0, 0))?;
@@ -219,7 +241,7 @@ fn inspect_entry(
             batch_bytes = 0;
         }
         let entry = entry?;
-        if version_control_marker(&entry.file_name()) {
+        if !allow_vcs && version_control_marker(&entry.file_name()) {
             return Err(invalid("目录中包含版本库或工作树，已跳过"));
         }
         let child = entry.path();
@@ -246,7 +268,7 @@ fn inspect_entry(
     progress(on_files(batch_files, batch_bytes))?;
     let children: Vec<Tree> = subdirectories
         .par_iter()
-        .map(|child| inspect_entry(child, &meta, depth + 1, on_files))
+        .map(|child| inspect_entry(child, &meta, depth + 1, allow_vcs, on_files))
         .collect::<io::Result<_>>()?;
     for (child, contents) in subdirectories.iter().zip(children) {
         tree.include(child, contents);

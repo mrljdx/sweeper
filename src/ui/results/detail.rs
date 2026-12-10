@@ -37,6 +37,7 @@ pub(super) struct Detail {
     name: String,
     meta: String,
     root: PathBuf,
+    allow_vcs: bool,
     pages: Vec<Page>,
     copied: bool,
 }
@@ -47,12 +48,18 @@ impl Detail {
             name: name.into(),
             meta: meta.into(),
             root: path.to_owned(),
+            allow_vcs: false,
             pages: vec![Page {
                 path: path.to_owned(),
                 listing: Listing::New,
             }],
             copied: false,
         }
+    }
+
+    pub(super) fn with_allow_vcs(mut self, allow_vcs: bool) -> Self {
+        self.allow_vcs = allow_vcs;
+        self
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui<'_>, lang: Lang, pal: Palette) {
@@ -62,10 +69,10 @@ impl Detail {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
-            let (root, path) = (self.root.clone(), page.path.clone());
+            let (root, path, allow_vcs) = (self.root.clone(), page.path.clone(), self.allow_vcs);
             let waker = ui.waker();
             thread::spawn(move || {
-                let _ = tx.send(read_contents(&root, &path, &flag));
+                let _ = tx.send(read_contents(&root, &path, allow_vcs, &flag));
                 waker.wake();
             });
             page.listing = Listing::Reading(Reader { cancel, rx });

@@ -170,6 +170,7 @@ pub(in crate::scanner) fn app_sources(
                 let gemini = loc.home.join(".gemini");
                 if [
                     "tmp",
+                    "tasks",
                     "settings.json",
                     "google_accounts.json",
                     "projects.json",

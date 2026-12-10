@@ -90,6 +90,7 @@ struct Item<'a> {
     bytes: u64,
     files: u64,
     age: Option<u64>,
+    allow_vcs: bool,
 }
 
 impl Item<'_> {
@@ -136,6 +137,7 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
                     bytes: item.size_bytes,
                     files: item.file_count,
                     age: Some(item.days_since_modified),
+                    allow_vcs: item.stamp.allows_vcs(),
                 });
             ui.key(tool, |ui| {
                 ai_files(
@@ -416,6 +418,7 @@ fn projects(
                         bytes: a.size_bytes,
                         files: a.file_count,
                         age: None,
+                        allow_vcs: false,
                     };
                     ui.key(&a.path, |ui| {
                         item_row(ui, pal, lang, &item, true, checked, &mut state.detail)
@@ -762,16 +765,19 @@ fn item_row(
                     .clicked()
                 {
                     used_control = true;
-                    *detail = Some(Detail::new(
-                        item.name,
-                        item.path,
-                        format!(
-                            "{}  ·  {}  ·  {}",
-                            item.source_description(),
-                            format_bytes(item.bytes),
-                            lang.count_files(item.files)
-                        ),
-                    ));
+                    *detail = Some(
+                        Detail::new(
+                            item.name,
+                            item.path,
+                            format!(
+                                "{}  ·  {}  ·  {}",
+                                item.source_description(),
+                                format_bytes(item.bytes),
+                                lang.count_files(item.files)
+                            ),
+                        )
+                        .with_allow_vcs(item.allow_vcs),
+                    );
                     ui.open_dialog("result-detail");
                 }
             });

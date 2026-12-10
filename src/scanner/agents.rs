@@ -305,6 +305,8 @@ pub(super) fn home_temps(
         }
     }
 
+    result.extend(gemini_tasks(home, progress));
+
     result.extend(files_in(
         &claude_home.join("debug"),
         Source::Ai(AiToolKind::Claude, "Claude 调试日志"),
@@ -379,6 +381,178 @@ pub(super) fn home_temps(
     result
 }
 
+fn is_gemini_task_id(name: &str) -> bool {
+    name.strip_prefix("c_")
+        .is_some_and(|hex| hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    plain_dir(dir)
+        && own_item(dir)
+        && fs::read_dir(dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .is_some()
+}
+
+fn gemini_tasks(home: &Path, progress: &ScanProgress) -> Vec<Candidate> {
+    let tasks_root = home.join(".gemini/tasks");
+    if !plain_dir(&tasks_root) || !own_item(&tasks_root) {
+        return Vec::new();
+    }
+    folders_in(&tasks_root, progress)
+        .into_iter()
+        .filter_map(|dir| {
+            let name = dir.file_name()?.to_string_lossy();
+            if !is_gemini_task_id(&name) {
+                return None;
+            }
+            let has_backup = dir_has_entries(&dir.join("backup"));
+            let has_workspace = dir_has_entries(&dir.join("workspace"));
+            let category = match (has_backup, has_workspace) {
+                (true, true) => "Gemini 任务备份与工作区",
+                (true, false) => "Gemini 任务文件备份",
+                (false, true) => "Gemini 任务工作区",
+                (false, false) => return None,
+            };
+            Some(Candidate {
+                path: dir,
+                source: Source::AiTask(AiToolKind::Gemini, category),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn task_display_name(tool: AiToolKind, path: &Path) -> String {
+    match tool {
+        AiToolKind::Gemini => gemini_task_label(path),
+        _ => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+fn gemini_task_label(task_dir: &Path) -> String {
+    let task_id = task_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let title = read_planner_title(&task_dir.join("workspace/artifacts/planner/task.md"));
+    let targets = collect_backup_targets(&task_dir.join("backup"));
+    let target_summary = match targets.len() {
+        0 => None,
+        1..=3 => Some(targets.join(", ")),
+        _ => Some(format!("{}, {}…", targets[0], targets[1])),
+    };
+    match (target_summary, title) {
+        (Some(targets), Some(title)) => format!("{targets} · {title} ({task_id})"),
+        (Some(targets), None) => format!("{targets} ({task_id})"),
+        (None, Some(title)) => format!("{title} ({task_id})"),
+        (None, None) => task_id,
+    }
+}
+
+fn read_planner_title(path: &Path) -> Option<String> {
+    if !own_item(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 65_536 {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    for raw_line in content.lines().take(12) {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        line = line.trim_start_matches('#').trim_start();
+        for prefix in ["- [x] ", "- [X] ", "- [ ] ", "- [/] ", "- ", "* "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+        if !line.is_empty() {
+            return Some(truncate_chars(line, 40));
+        }
+    }
+    None
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn collect_backup_targets(backup_dir: &Path) -> Vec<String> {
+    if !plain_dir(backup_dir) || !own_item(backup_dir) {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    descend_backup_targets(backup_dir, 0, true, &mut targets);
+    targets
+}
+
+fn descend_backup_targets(
+    dir: &Path,
+    depth: usize,
+    can_branch: bool,
+    out: &mut Vec<String>,
+) {
+    if depth > 10 || out.len() >= 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    let mut has_files = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let path = entry.path();
+        if !own_item(&path) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            subdirs.push(path);
+        } else if ft.is_file() {
+            has_files = true;
+        }
+    }
+    if has_files || (subdirs.len() > 1 && !can_branch) || (subdirs.len() > 3 && depth > 0) {
+        if depth > 0
+            && let Some(name) = dir.file_name().and_then(|n| n.to_str())
+            && !out.iter().any(|existing| existing == name)
+        {
+            out.push(name.to_owned());
+        }
+        return;
+    }
+    if subdirs.len() == 1 {
+        descend_backup_targets(&subdirs[0], depth + 1, can_branch, out);
+    } else if subdirs.len() > 1 {
+        subdirs.sort();
+        for sub in subdirs.into_iter().take(4) {
+            descend_backup_targets(&sub, depth + 1, false, out);
+        }
+    }
+}
+
 pub(super) fn system_temps(
     root: &Path,
     detected: &[AiToolKind],
@@ -434,6 +608,9 @@ pub fn english_agent_reason(reason: &str) -> &str {
         "Codex 任务临时文件" => "Codex temporary task output",
         "Claude 后台任务输出" => "Claude background task output",
         "Gemini 工具输出" => "Gemini tool output",
+        "Gemini 任务备份与工作区" => "Gemini task backup & workspace",
+        "Gemini 任务文件备份" => "Gemini task file backup",
+        "Gemini 任务工作区" => "Gemini task workspace",
         "Claude 调试日志" => "Claude debug log",
         "Antigravity 临时输出" => "Antigravity temporary output",
         "图形着色器缓存 · 可重新编译" => "GPU shader cache · recompilable",

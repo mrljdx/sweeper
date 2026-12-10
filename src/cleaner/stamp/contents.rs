@@ -26,14 +26,15 @@ pub(crate) enum Contents {
 pub(crate) fn read_contents(
     root: &Path,
     path: &Path,
+    allow_vcs: bool,
     cancelled: &AtomicBool,
 ) -> io::Result<Contents> {
     progress(!cancelled.load(Ordering::Relaxed))?;
     if !path.starts_with(root) {
         return Err(invalid("路径超出所选目录"));
     }
-    let root_meta = check_path(root)?;
-    let meta = check_path(path)?;
+    let root_meta = check_path(root, allow_vcs)?;
+    let meta = check_path(path, allow_vcs)?;
     ensure_same_volume(&meta, &root_meta)?;
     if meta.is_file() {
         return Ok(Contents::File(disk_usage(&meta)));
@@ -55,7 +56,7 @@ pub(crate) fn read_contents(
                 if is_link(&info) {
                     return Ok((EntryKind::Link, None, 0));
                 }
-                if child.file_name().is_some_and(version_control_marker) {
+                if !allow_vcs && child.file_name().is_some_and(version_control_marker) {
                     return Err(invalid("版本库元数据受保护"));
                 }
                 if info.is_file() {
@@ -64,7 +65,7 @@ pub(crate) fn read_contents(
                 if !info.is_dir() {
                     return Err(invalid("特殊文件"));
                 }
-                let tree = inspect_entry(&child, &meta, 1, &keep_going)?;
+                let tree = inspect_entry(&child, &meta, 1, allow_vcs, &keep_going)?;
                 Ok((EntryKind::Folder, Some(tree.bytes), tree.files))
             })();
             let (kind, bytes, files) = measured.unwrap_or((EntryKind::Unavailable, None, 0));
@@ -77,7 +78,7 @@ pub(crate) fn read_contents(
         })
         .collect();
     progress(keep_going(0, 0))?;
-    if metadata_digest(&check_path(path)?)? != unchanged {
+    if metadata_digest(&check_path(path, allow_vcs)?)? != unchanged {
         return Err(invalid("读取期间目录已改变"));
     }
     entries.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
@@ -108,16 +109,19 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
         let cancel = AtomicBool::new(false);
-        let Contents::Folder(children) = read_contents(&root, &root, &cancel).unwrap() else {
+        let Contents::Folder(children) = read_contents(&root, &root, false, &cancel).unwrap()
+        else {
             panic!("expected directory");
         };
         let (_, bytes, files) = PathStamp::inspect(&root, &|_, _| true).unwrap();
         assert_eq!(children.iter().filter_map(|e| e.bytes).sum::<u64>(), bytes);
         assert_eq!(children.iter().map(|e| e.files).sum::<u64>(), files);
-        let Contents::Folder(entries) = read_contents(&root, &sub, &cancel).unwrap() else {
+        let Contents::Folder(entries) = read_contents(&root, &sub, false, &cancel).unwrap() else {
             panic!("expected directory");
         };
-        let Contents::File(size) = read_contents(&root, &sub.join("one"), &cancel).unwrap() else {
+        let Contents::File(size) =
+            read_contents(&root, &sub.join("one"), false, &cancel).unwrap()
+        else {
             panic!("expected file");
         };
         assert_eq!(entries[0].bytes, Some(size));
@@ -128,10 +132,10 @@ mod tests {
                     .iter()
                     .any(|e| e.kind == EntryKind::Link && e.bytes.is_none())
             );
-            assert!(read_contents(&root, &root.join("alias"), &cancel).is_err());
+            assert!(read_contents(&root, &root.join("alias"), false, &cancel).is_err());
         }
-        assert!(read_contents(&root, root.parent().unwrap(), &cancel).is_err());
+        assert!(read_contents(&root, root.parent().unwrap(), false, &cancel).is_err());
         cancel.store(true, Ordering::Relaxed);
-        assert!(read_contents(&root, &root, &cancel).is_err());
+        assert!(read_contents(&root, &root, false, &cancel).is_err());
     }
 }

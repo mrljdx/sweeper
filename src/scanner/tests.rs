@@ -567,3 +567,75 @@ fn orphan_task_output_appears_in_tools_only_while_verified_files_remain() {
     combined.replace_category(ScanCategory::Ai, scan());
     assert!(combined.ai_temps.is_empty() && combined.detected_agents.is_empty());
 }
+
+#[test]
+fn gemini_app_tasks_are_discovered_per_task_including_backed_up_repos() {
+    let f = Fixture::new();
+    // Task 1: recent backup of two git repos (sweeper + Winc), modified today.
+    f.file(
+        ".gemini/tasks/c_5dedbf6b53f1ba0f/backup/Users/dev/Workspace/Cached/sweeper/.git/HEAD",
+        false,
+    );
+    f.file(
+        ".gemini/tasks/c_5dedbf6b53f1ba0f/backup/Users/dev/Workspace/Cached/sweeper/Cargo.toml",
+        false,
+    );
+    f.file(
+        ".gemini/tasks/c_5dedbf6b53f1ba0f/backup/Users/dev/Workspace/Github/Winc/README.md",
+        false,
+    );
+    // Task 2: both backup and planner task.md.
+    f.file(
+        ".gemini/tasks/c_c1da03d9ed0a41b1/backup/Users/dev/Workspace/Products/AILive2D/app.rs",
+        false,
+    );
+    let plan = f.file(
+        ".gemini/tasks/c_c1da03d9ed0a41b1/workspace/artifacts/planner/task.md",
+        false,
+    );
+    fs::write(&plan, "# Project Aether2D Checklist\n- [x] step 1\n").unwrap();
+    // Task 3: workspace only.
+    f.file(
+        ".gemini/tasks/c_02a0f2e9ba7bc88b/workspace/notes.txt",
+        false,
+    );
+    // Empty task dir and unrelated dir name must be ignored.
+    fs::create_dir_all(f.0.join(".gemini/tasks/c_0000000000000000/workspace")).unwrap();
+    f.file(".gemini/tasks/not_a_task/workspace/ignore.txt", true);
+
+    let loc = agent_locations(&f);
+    let snap = scan_one(ScanCategory::Ai, None, Arc::default(), |_, progress, _| {
+        agents::home_temps(&loc.home, &loc.codex, &loc.claude, progress)
+    })
+    .unwrap();
+
+    assert_eq!(snap.ai_temps.len(), 3);
+    let by_path: std::collections::HashMap<_, _> = snap
+        .ai_temps
+        .iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+
+    let t1 = by_path[&f.0.join(".gemini/tasks/c_5dedbf6b53f1ba0f")];
+    assert_eq!(t1.tool, AiToolKind::Gemini);
+    assert_eq!(t1.category, "Gemini 任务文件备份");
+    assert_eq!(t1.name, "sweeper, Winc (c_5dedbf6b53f1ba0f)");
+    assert_eq!(t1.file_count, 3);
+    assert!(t1.stamp.allows_vcs());
+
+    let t2 = by_path[&f.0.join(".gemini/tasks/c_c1da03d9ed0a41b1")];
+    assert_eq!(t2.category, "Gemini 任务备份与工作区");
+    assert_eq!(
+        t2.name,
+        "AILive2D · Project Aether2D Checklist (c_c1da03d9ed0a41b1)"
+    );
+
+    let t3 = by_path[&f.0.join(".gemini/tasks/c_02a0f2e9ba7bc88b")];
+    assert_eq!(t3.category, "Gemini 任务工作区");
+    assert_eq!(t3.name, "c_02a0f2e9ba7bc88b");
+
+    // Detail browsing with allow_vcs=true can inspect the backed-up repo without failing on .git.
+    let cancel = AtomicBool::new(false);
+    let contents = crate::cleaner::read_contents(&t1.path, &t1.path, true, &cancel).unwrap();
+    assert!(matches!(contents, crate::cleaner::Contents::Folder(entries) if !entries.is_empty()));
+}

@@ -71,6 +71,7 @@ impl ScanProgress {
 enum Source {
     Project(usize),
     Ai(AiToolKind, &'static str),
+    AiTask(AiToolKind, &'static str),
     Global(&'static str, &'static str, bool),
 }
 
@@ -188,13 +189,18 @@ fn scan_one(
             if progress.cancelled() {
                 return None;
             }
-            let result = PathStamp::inspect(&c.path, &|files, bytes| {
+            let on_files = |files, bytes| {
                 if files > 0 {
                     progress.files_scanned.fetch_add(files, Ordering::Relaxed);
                     progress.bytes_found.fetch_add(bytes, Ordering::Relaxed);
                 }
                 !progress.cancelled()
-            });
+            };
+            let result = if matches!(c.source, Source::AiTask(_, _)) {
+                PathStamp::inspect_backup(&c.path, &on_files)
+            } else {
+                PathStamp::inspect(&c.path, &on_files)
+            };
             match result {
                 Ok((stamp, bytes, files)) if files > 0 => Some((c, stamp, bytes, files)),
                 Ok(_) => None,
@@ -264,6 +270,20 @@ fn scan_one(
                         stamp,
                     });
                 }
+            }
+            Source::AiTask(tool, category) => {
+                let days_since_modified = days_since(modified);
+                snap.ai_temps.push(AiTempEntry {
+                    name: agents::task_display_name(tool, &path),
+                    is_dir: path.is_dir(),
+                    path,
+                    tool,
+                    category: category.into(),
+                    size_bytes,
+                    file_count,
+                    days_since_modified,
+                    stamp,
+                });
             }
             Source::Global(name, ecosystem, custom_location) => {
                 snap.global_caches.push(GlobalCacheEntry {
