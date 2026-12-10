@@ -1,6 +1,16 @@
 use super::*;
 use cpui::{Color, FileDialog, FileDialogOutcome, Ui};
 
+impl From<ScanCategory> for Tab {
+    fn from(category: ScanCategory) -> Self {
+        match category {
+            ScanCategory::Projects => Self::Projects,
+            ScanCategory::Ai => Self::Ai,
+            ScanCategory::Global => Self::Global,
+        }
+    }
+}
+
 impl Tab {
     pub(super) fn category(self) -> Option<ScanCategory> {
         match self {
@@ -336,10 +346,6 @@ impl SweeperApp {
         let compact = ui.available_width() < 740.;
         let last = metrics.map(|m| local_time(m.finished_at));
         let time = metrics.map(|m| m.duration);
-        let working = self
-            .worker
-            .as_ref()
-            .is_some_and(|w| w.kind == Job::Category(category));
         let busy = self.worker.is_some();
         let active_tool = self.ai_view.tool().filter(|_| category == ScanCategory::Ai);
         let description = match category {
@@ -445,43 +451,6 @@ impl SweeperApp {
                     }
                 });
 
-                if working {
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .px(14)
-                        .py(10)
-                        .bg(tint)
-                        .rounded(10)
-                        .gap(10)
-                        .children(|ui| {
-                            ui.spinner();
-                            let files = self.progress.files_scanned.load(Ordering::Relaxed);
-                            let msg = if lang.is_en() {
-                                format!("Scanning {label} · {files} files checked")
-                            } else {
-                                format!("正在扫描 {label} · 已检查 {files} 个文件")
-                            };
-                            ui.text(msg).text_color(accent);
-                            ui.spacer();
-                            let cancelled = self.progress.cancelled.load(Ordering::Relaxed);
-                            if ui
-                                .button(if cancelled {
-                                    lang.t("正在停止", "Stopping")
-                                } else {
-                                    lang.t("取消扫描", "Cancel")
-                                })
-                                .small()
-                                .outline()
-                                .disabled(cancelled)
-                                .clicked()
-                            {
-                                self.progress.cancelled.store(true, Ordering::Relaxed);
-                            }
-                        });
-                    ui.request_repaint_after(Duration::from_millis(200));
-                }
-
                 if let Some(last) = &last
                     && category != ScanCategory::Global
                 {
@@ -521,9 +490,11 @@ impl SweeperApp {
                             divider(ui, pal);
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.text(lang.t("上次扫描", "Last Scan"))
+                                    .w_fill()
                                     .text_sm()
                                     .text_color(pal.muted);
                                 ui.text(last)
+                                    .w_fill()
                                     .text_size(16)
                                     .font_medium()
                                     .text_color(pal.ink);
@@ -535,14 +506,17 @@ impl SweeperApp {
                                 } else {
                                     format!("耗时 {duration}")
                                 };
-                                ui.text(text).text_color(pal.muted).text_sm();
+                                ui.text(text)
+                                    .w(108)
+                                    .text_align(cpui::Align::End)
+                                    .text_color(pal.muted)
+                                    .text_sm();
                             }
                         });
                 }
 
                 if !scanned
                     && busy
-                    && !working
                     && matches!(category, ScanCategory::Ai | ScanCategory::Global)
                 {
                     empty(
@@ -556,18 +530,13 @@ impl SweeperApp {
                         ),
                     );
                 } else if category == ScanCategory::Ai {
-                    self.ai_browser(ui, scanned, working);
+                    self.ai_browser(ui, scanned);
                 } else if category == ScanCategory::Global && !scanned {
-                    let title = if working {
-                        lang.t("正在测量本机开发缓存", "Measuring development caches")
-                    } else {
-                        lang.t("检测开发语言缓存", "Discover development caches")
-                    };
                     empty(
                         ui,
                         pal,
                         Icon::Database,
-                        title,
+                        lang.t("检测开发语言缓存", "Discover development caches"),
                         lang.t(
                             "按语言识别缓存并统计目录占用和文件数。",
                             "Measuring disk usage and file counts for each language.",
@@ -576,7 +545,7 @@ impl SweeperApp {
                 } else if category == ScanCategory::Global || (scanned && count > 0) {
                     results::results(ui, self);
                 } else {
-                    project_empty(ui, pal, lang, scanned, working);
+                    project_empty(ui, pal, lang, scanned);
                 }
             });
     }
@@ -584,8 +553,9 @@ impl SweeperApp {
 
 fn metric(ui: &mut Ui<'_>, pal: Palette, label: &str, value: &str, accent: Color) {
     ui.column().w_fill().gap(2).children(|ui| {
-        ui.text(label).text_sm().text_color(pal.muted);
+        ui.text(label).w_fill().text_sm().text_color(pal.muted);
         ui.text(value)
+            .w_fill()
             .text_size(23)
             .font_semibold()
             .text_color(accent);
@@ -596,10 +566,8 @@ fn divider(ui: &mut Ui<'_>, pal: Palette) {
     ui.column().size(1, 32).bg(pal.line).children(|_| {});
 }
 
-fn project_empty(ui: &mut Ui<'_>, pal: Palette, lang: Lang, scanned: bool, working: bool) {
-    let title = if working {
-        lang.t("正在检查项目产物", "Checking build artifacts")
-    } else if scanned {
+fn project_empty(ui: &mut Ui<'_>, pal: Palette, lang: Lang, scanned: bool) {
+    let title = if scanned {
         lang.t("未发现可清理的项目产物", "No build artifacts found")
     } else {
         lang.t("查看项目构建产物", "Find project build artifacts")

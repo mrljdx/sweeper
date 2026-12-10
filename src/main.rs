@@ -3,6 +3,7 @@ mod cleaner;
 mod desktop_icon;
 mod history;
 mod model;
+mod notify;
 mod scanner;
 mod ui;
 

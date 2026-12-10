@@ -33,7 +33,7 @@ struct Usage {
 }
 
 impl SweeperApp {
-    pub(super) fn ai_browser(&mut self, ui: &mut Ui<'_>, scanned: bool, working: bool) {
+    pub(super) fn ai_browser(&mut self, ui: &mut Ui<'_>, scanned: bool) {
         let lang = self.prefs.lang;
         let pal = self.palette();
         if !scanned {
@@ -41,11 +41,7 @@ impl SweeperApp {
                 ui,
                 pal,
                 Icon::Sparkle,
-                if working {
-                    lang.t("正在识别本机 AI 工具", "Detecting local AI tools")
-                } else {
-                    lang.t("检测本机 AI 工具", "Discover local AI tools")
-                },
+                lang.t("检测本机 AI 工具", "Discover local AI tools"),
                 lang.t(
                     "检查应用、命令行工具和已知数据目录。",
                     "Checking applications, command-line tools and known data locations.",
@@ -206,9 +202,13 @@ impl SweeperApp {
                             .t("暂无可清理的 AI 文件", "No eligible AI files")
                             .into(),
                     };
-                    ui.column().fill().center().gap(10).children(|ui| {
+                    ui.column().fill().center().px(24).gap(10).children(|ui| {
                         tile(ui, Icon::ClipboardCheck, pal.accent, pal.accent_tint, 40);
-                        ui.heading(&title).text_size(18).text_color(pal.ink);
+                        ui.heading(&title)
+                            .w_fill()
+                            .text_align(cpui::Align::Center)
+                            .text_size(18)
+                            .text_color(pal.ink);
                         ui.column().w_fill().max_w(430).children(|ui| {
                             ui.text(lang.t("缓存和任务文件须来源明确，并且至少 24 小时未修改。",
                                 "Only known caches and task files left unchanged for at least 24 hours are eligible."))

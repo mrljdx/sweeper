@@ -8,6 +8,14 @@ struct Selected<'a> {
 }
 
 impl SweeperApp {
+    pub(super) fn all_selected_failed(&self) -> bool {
+        !self.checked_paths.is_empty()
+            && self
+                .checked_paths
+                .iter()
+                .all(|p| self.failed.contains_key(p))
+    }
+
     fn selection(&self) -> Vec<Selected<'_>> {
         let lang = self.prefs.lang;
         let mut items = Vec::with_capacity(self.checked_paths.len());
@@ -63,7 +71,11 @@ impl SweeperApp {
         self.category_body(ui);
         let pal = self.palette();
         let lang = self.prefs.lang;
-        let bytes: u64 = self.selection().iter().map(|i| i.bytes).sum();
+        let items = self.selection();
+        let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+        let count = items.len();
+        let all_failed = self.all_selected_failed();
+        let busy = self.worker.is_some();
         ui.separator();
         ui.row()
             .px(24)
@@ -77,21 +89,36 @@ impl SweeperApp {
                     .size(18)
                     .text_color(pal.accent);
                 let sel_text = if lang.is_en() {
-                    format!("{} selected", lang.count_items(self.checked_paths.len()))
+                    format!("{} selected", lang.count_items(count))
                 } else {
-                    format!("已选 {} 项", self.checked_paths.len())
+                    format!("已选 {count} 项")
                 };
                 ui.text(sel_text).font_semibold().text_color(pal.ink);
                 ui.text(format_bytes(bytes)).text_color(pal.muted);
                 ui.spacer();
                 if ui
-                    .button(lang.t("查看清单", "Review Queue"))
+                    .button(if all_failed {
+                        lang.t("前往清单重试", "Review and Retry")
+                    } else {
+                        lang.t("查看清单", "Review Queue")
+                    })
                     .icon_end(Icon::ArrowRight)
-                    .primary()
-                    .disabled(self.checked_paths.is_empty())
+                    .outline()
+                    .disabled(count == 0 || busy)
                     .clicked()
                 {
                     self.tab = Tab::Queue;
+                }
+                if count > 0
+                    && !all_failed
+                    && ui
+                        .button(lang.t("移入回收站", "Move to Trash"))
+                        .primary()
+                        .icon(Icon::Trash)
+                        .disabled(busy)
+                        .clicked()
+                {
+                    ui.open_dialog("trash");
                 }
             });
     }
@@ -106,7 +133,7 @@ impl SweeperApp {
         let mut detail = None;
         let mut clear = false;
         let mut browse = false;
-        let all_failed = count > 0 && items.iter().all(|i| self.failed.contains_key(i.path));
+        let all_failed = self.all_selected_failed();
         ui.column().fill().p(24).gap(14).children(|ui| {
             ui.heading(Tab::Queue.label(lang))
                 .text_size(25)
@@ -361,7 +388,7 @@ impl SweeperApp {
                 };
                 dialog
                     .description(desc)
-                    .cancel(lang.t("返回清单", "Back"))
+                    .cancel(lang.t("取消", "Cancel"))
                     .confirm(lang.t("确认移入", "Move to Trash"))
                     .confirmed()
             } else {
@@ -411,5 +438,61 @@ impl SweeperApp {
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
+    use cpui::{Context, Offscreen};
+    use std::fs;
+
+    #[test]
+    fn browse_trash_opens_confirmation_and_keeps_selection() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sweeper-review-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        fs::write(root.join("target/output"), "fixture").unwrap();
+        let snapshot = scan_category(ScanCategory::Projects, Some(&root), Arc::default());
+        fs::remove_dir_all(&root).unwrap();
+        let selected = HashSet::from([root.join("target")]);
+        let mut app = SweeperApp {
+            tab: Tab::Projects,
+            snapshot: Some(snapshot.unwrap()),
+            checked_paths: selected.clone(),
+            ..Default::default()
+        };
+        app.prefs.lang = Lang::En;
+        let mut target = Offscreen::new(820., 600., 1.).unwrap();
+        let mut ctx = Context::new(app.palette().to_theme());
+        ctx.frame(&mut target, &mut app);
+        let button = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Move to Trash"))
+            .expect("browse page has a direct Trash action")
+            .0;
+        assert!(ctx.accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: button,
+            data: None,
+        }));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Move Selected Items to Trash?"))
+        );
+        assert!(matches!(app.tab, Tab::Projects));
+        assert!(app.worker.is_none());
+        assert_eq!(app.checked_paths, selected);
     }
 }

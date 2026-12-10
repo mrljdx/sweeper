@@ -196,10 +196,88 @@ pub(super) fn storage_illustration(ui: &mut Ui<'_>, pal: Palette) {
     });
 }
 
+pub(super) fn radar_scanner(ui: &mut Ui<'_>, pal: Palette, elapsed_secs: f32, active: bool) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+
+    ui.canvas(192, 192).paint(|p| {
+        let center = (96., 96.);
+        let radius = 80.;
+        let point = |angle: f32, r: f32| (center.0 + r * angle.cos(), center.1 + r * angle.sin());
+        let disc = |p: &mut Painter<'_>, (x, y): (f32, f32), r: f32, color: Color| {
+            p.rounded(Rect::new(x - r, y - r, 2. * r, 2. * r), r, color);
+        };
+        let ink = if active { pal.accent } else { pal.muted };
+        disc(p, center, radius, pal.paper.mix(pal.accent_tint, 0.65));
+
+        let grid = ink.alpha(0.18);
+        for ring in 1..=4 {
+            p.circle(center, radius * ring as f32 / 4., 1., grid);
+        }
+        for axis in [0., FRAC_PI_2] {
+            p.line(point(axis, -radius), point(axis, radius), 1., grid);
+        }
+        for tick in 0..32 {
+            let angle = TAU * tick as f32 / 32.;
+            let length = if tick % 8 == 0 { 5. } else { 2. };
+            p.line(
+                point(angle, radius + 3.),
+                point(angle, radius + 3. + length),
+                1.,
+                grid,
+            );
+        }
+
+        // Start at twelve o'clock and sweep clockwise; the tail fades behind the leading edge.
+        let sweep = TAU * (elapsed_secs / 2.4).fract() - FRAC_PI_2;
+        if active {
+            const SLICES: usize = 24;
+            let step = 1.4 / SLICES as f32;
+            for slice in 0..SLICES {
+                let angle = sweep - step * slice as f32;
+                let intensity = 1. - slice as f32 / SLICES as f32;
+                shape(
+                    p,
+                    &[center, point(angle, radius), point(angle - step, radius)],
+                    ink.alpha(0.32 * intensity * intensity),
+                );
+            }
+            p.line(center, point(sweep, radius), 1.5, ink);
+        }
+
+        for (bearing, distance) in [
+            (0.13, 0.63),
+            (0.31, 0.83),
+            (0.49, 0.38),
+            (0.73, 0.68),
+            (0.91, 0.47),
+        ] {
+            let angle = TAU * bearing - FRAC_PI_2;
+            let age = (sweep - angle).rem_euclid(TAU);
+            let glow = if active { (-1.8 * age).exp() } else { 0. };
+            let location = point(angle, radius * distance);
+            disc(p, location, 3. + 5. * glow, ink.alpha(0.22 * glow));
+            disc(p, location, 2.1 + glow, ink.alpha(0.35 + 0.65 * glow));
+        }
+        let breath = if active {
+            (1. + (2. * sweep).cos()) * 0.5
+        } else {
+            0.
+        };
+        disc(p, center, 5. + 2. * breath, ink.alpha(0.14 + 0.08 * breath));
+        disc(p, center, 2.8, ink);
+    });
+}
+
 pub(super) fn empty(ui: &mut Ui<'_>, pal: Palette, icon: IconName, title: &str, hint: &str) {
-    ui.column().fill().center().gap(12).children(|ui| {
+    ui.column().fill().center().px(24).gap(12).children(|ui| {
         tile(ui, icon, pal.accent, pal.accent_tint, 48);
-        ui.heading(title).text_color(pal.ink);
-        ui.text(hint).text_color(pal.muted);
+        ui.heading(title)
+            .w_fill()
+            .text_align(cpui::Align::Center)
+            .text_color(pal.ink);
+        ui.text(hint)
+            .w_fill()
+            .text_align(cpui::Align::Center)
+            .text_color(pal.muted);
     });
 }

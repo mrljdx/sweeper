@@ -11,7 +11,8 @@ mod visual;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::Ordering, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,10 +20,12 @@ use crate::cleaner::{self, CleanupReport, TrashFailure};
 use crate::history::{Batch, History, SpaceProbe};
 use crate::model::{ScanCategory, ScanSnapshot, format_bytes};
 use crate::scanner::{ScanOptions, ScanProgress, scan_all, scan_category};
-use cpui::{App, FileDialogOutcome, IconName as Icon, Options, Ui};
+use cpui::{App, AppControl, Attention, FileDialogOutcome, IconName as Icon, Options, Ui, Window};
 use i18n::Lang;
 use prefs::UserPrefs;
 use visual::*;
+
+const MAIN_WINDOW: Window = Window::MAIN;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum Tab {
@@ -69,6 +72,32 @@ struct Worker {
     started: Instant,
 }
 
+struct ScanSummary {
+    tab: Tab,
+    candidates: usize,
+    bytes: u64,
+}
+
+impl ScanSummary {
+    fn new(snapshot: &ScanSnapshot, categories: &[ScanCategory], tab: Tab) -> Self {
+        let (candidates, bytes) = categories
+            .iter()
+            .flat_map(|&kind| snapshot.entries_in(kind))
+            .fold((0, 0u64), |(count, bytes), (_, stamp)| {
+                (count + 1, bytes.saturating_add(stamp.size_bytes()))
+            });
+        Self { tab, candidates, bytes }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowAction {
+    None,
+    OpenAndFocus,
+    Focus,
+    Quit,
+}
+
 struct Record {
     title: String,
     detail: String,
@@ -99,6 +128,13 @@ struct SweeperApp {
     browse: results::BrowseState,
     progress: Arc<ScanProgress>,
     worker: Option<Worker>,
+    running_in_background: bool,
+    quit_requested: bool,
+    reopen_requested: Arc<AtomicBool>,
+    window_focused: bool,
+    attention_pending: bool,
+    notifications_prepared: bool,
+    notified_tab: Option<Tab>,
     notices: Option<String>,
     records: Vec<Record>,
     failed: HashMap<PathBuf, TrashFailure>,
@@ -106,6 +142,15 @@ struct SweeperApp {
 }
 
 impl SweeperApp {
+    fn window_options(&self) -> Options {
+        Options::new("Sweeper")
+            .size(1180, 760)
+            .min_size(820, 600)
+            .theme(self.palette().to_theme())
+            .appearance(self.prefs.theme_mode.appearance())
+            .locale(self.prefs.lang.cpui_locale())
+    }
+
     pub(super) fn palette(&self) -> Palette {
         Palette::for_mode(self.prefs.theme_mode.is_dark())
     }
@@ -148,6 +193,7 @@ impl SweeperApp {
             rx,
             started: Instant::now(),
         });
+        self.notified_tab = None;
         self.notices = None;
     }
 
@@ -171,12 +217,7 @@ impl SweeperApp {
         if self.worker.is_some() || self.checked_paths.is_empty() {
             return;
         }
-        if job == Job::Delete
-            && !self
-                .checked_paths
-                .iter()
-                .all(|p| self.failed.contains_key(p))
-        {
+        if job == Job::Delete && !self.all_selected_failed() {
             return;
         }
         let Some(snap) = self.snapshot.take() else {
@@ -208,13 +249,11 @@ impl SweeperApp {
         });
     }
 
-    fn poll(&mut self) {
-        let Some(job) = &self.worker else {
-            return;
-        };
+    fn poll(&mut self) -> Option<ScanSummary> {
+        let job = self.worker.as_ref()?;
         let result = job.rx.try_recv();
         if matches!(result, Err(mpsc::TryRecvError::Empty)) {
-            return;
+            return None;
         }
         self.worker = None;
         let lang = self.prefs.lang;
@@ -275,10 +314,15 @@ impl SweeperApp {
                 } else {
                     Tab::Projects
                 };
+                let summary = ScanSummary::new(&snap, &ScanCategory::ALL, self.tab);
                 self.snapshot = Some(snap);
+                return Some(summary);
             }
             Ok(Finished::Category(category, Ok(snap))) => {
                 self.finish_category(category, snap);
+                return self.snapshot.as_ref().map(|snapshot| {
+                    ScanSummary::new(snapshot, &[category], Tab::from(category))
+                });
             }
             Ok(Finished::Scan(Err(e)) | Finished::Category(_, Err(e))) => {
                 self.note(lang.t("扫描失败", "Scan Failed"), &e, true);
@@ -368,6 +412,49 @@ impl SweeperApp {
                 }
             }
         }
+        None
+    }
+
+    fn announce_scan(&mut self, summary: ScanSummary, window_open: bool, waker: cpui::Waker) {
+        self.tab = summary.tab;
+        self.notified_tab = Some(summary.tab);
+        self.attention_pending = window_open;
+        crate::notify::scan_complete(
+            self.prefs.lang.is_en(),
+            summary.candidates,
+            summary.bytes,
+            Arc::clone(&self.reopen_requested),
+            waker,
+        );
+    }
+
+    fn main_window_focused(&self) -> bool {
+        // A worker wake can arrive before cpui draws the frame for a focus change.
+        #[cfg(target_os = "macos")]
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(main);
+            return app.isActive() && app.keyWindow().is_some();
+        }
+        self.window_focused
+    }
+
+    fn window_action(&mut self, closed: bool, dock_reopened: bool) -> WindowAction {
+        let notification_clicked = self.reopen_requested.swap(false, Ordering::AcqRel);
+        if closed && self.quit_requested && self.worker.is_none() {
+            return WindowAction::Quit;
+        }
+        // run_in_background starts without a window. After a scan close, only
+        // an explicit activation should create another one.
+        if !(dock_reopened || notification_clicked || (closed && !self.running_in_background)) {
+            return WindowAction::None;
+        }
+        if let Some(Job::Category(category)) = self.worker.as_ref().map(|w| w.kind) {
+            self.tab = Tab::from(category);
+        } else if let Some(tab) = self.notified_tab.take() {
+            self.tab = tab;
+        }
+        self.running_in_background = false;
+        if closed { WindowAction::OpenAndFocus } else { WindowAction::Focus }
     }
 
     fn picker_results(&mut self, ui: &mut Ui<'_>) {
@@ -563,29 +650,57 @@ impl SweeperApp {
 }
 
 impl App for SweeperApp {
-    fn close_requested(&mut self, _window: cpui::Window) -> bool {
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(|w| matches!(w.kind, Job::Trash | Job::Delete))
-        {
-            self.notices = Some(
-                self.prefs
-                    .lang
-                    .t(
+    fn close_requested(&mut self, _window: Window) -> bool {
+        match self.worker.as_ref().map(|w| w.kind) {
+            Some(Job::Trash | Job::Delete) => {
+                self.notices = Some(
+                    self.prefs.lang.t(
                         "正在完成清理并保存记录，完成后即可关闭窗口。",
                         "Finishing cleanup and saving records. You can close once complete.",
                     )
                     .into(),
-            );
-            return false;
+                );
+                false
+            }
+            Some(Job::Scan | Job::Category(_)) => {
+                self.running_in_background = true;
+                true
+            }
+            None => {
+                self.quit_requested = true;
+                true
+            }
         }
-        self.progress.cancelled.store(true, Ordering::Relaxed);
-        true
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if !self.notifications_prepared {
+            self.notifications_prepared = true;
+            crate::notify::prepare(Arc::clone(&self.reopen_requested), app.waker());
+        }
+        let closed = app.windows().is_empty();
+        if let Some(summary) = self.poll() && (closed || !self.main_window_focused()) {
+            self.announce_scan(summary, !closed, app.waker());
+        }
+        match self.window_action(closed, app.reopened()) {
+            WindowAction::OpenAndFocus => {
+                app.open_window(MAIN_WINDOW, self.window_options());
+                app.focus_window(MAIN_WINDOW);
+            }
+            WindowAction::Focus => app.focus_window(MAIN_WINDOW),
+            WindowAction::Quit => app.quit(),
+            WindowAction::None => {}
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.poll();
+        self.window_focused = ui.window_focused();
+        if let Some(summary) = self.poll() && !self.window_focused {
+            self.announce_scan(summary, true, ui.waker());
+        }
+        if std::mem::take(&mut self.attention_pending) && !self.window_focused {
+            ui.request_attention(Attention::Informational);
+        }
         self.picker_results(ui);
         let pal = self.palette();
         let lang = self.prefs.lang;
@@ -699,7 +814,10 @@ impl App for SweeperApp {
                 if self
                     .worker
                     .as_ref()
-                    .is_some_and(|w| !matches!(w.kind, Job::Category(_)))
+                    .is_some_and(|w| match w.kind {
+                        Job::Category(category) => self.tab.category() == Some(category),
+                        _ => true,
+                    })
                 {
                     self.busy_view(ui);
                     return;
@@ -769,13 +887,6 @@ fn local_date_time(time: std::time::SystemTime) -> String {
 
 pub fn run_gui() -> Result<(), cpui::Error> {
     let prefs = UserPrefs::load();
-    let pal = Palette::for_mode(prefs.theme_mode.is_dark());
-    let options = Options::new("Sweeper")
-        .size(1180, 760)
-        .min_size(820, 600)
-        .theme(pal.to_theme())
-        .appearance(prefs.theme_mode.appearance())
-        .locale(prefs.lang.cpui_locale());
     let mut app = SweeperApp {
         prefs,
         ..Default::default()
@@ -792,5 +903,63 @@ pub fn run_gui() -> Result<(), cpui::Error> {
             });
         }
     }
-    cpui::run(options, app)
+    cpui::run_in_background(app.window_options(), app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_worker(kind: Job) -> Worker {
+        let (_tx, rx) = mpsc::channel();
+        Worker {
+            kind,
+            rx,
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn initial_launch_opens_main_window_and_idle_close_quits() {
+        let mut app = SweeperApp::default();
+        assert_eq!(app.window_action(true, false), WindowAction::OpenAndFocus);
+        assert!(app.close_requested(MAIN_WINDOW));
+        assert!(app.quit_requested);
+        assert_eq!(app.window_action(true, false), WindowAction::Quit);
+    }
+
+    #[test]
+    fn closing_during_scan_continues_in_background_and_reopens_to_results() {
+        let mut app = SweeperApp::default();
+        app.worker = Some(dummy_worker(Job::Scan));
+        assert!(app.close_requested(MAIN_WINDOW));
+        assert!(!app.progress.cancelled.load(Ordering::Relaxed));
+        assert!(app.running_in_background);
+        assert!(!app.quit_requested);
+        assert_eq!(app.window_action(true, false), WindowAction::None);
+
+        // Scan completes in background: process stays alive waiting for user to reopen.
+        app.worker = None;
+        app.notified_tab = Some(Tab::Projects);
+        assert_eq!(app.window_action(true, false), WindowAction::None);
+
+        // Reopening from Dock opens main window directly on the results tab.
+        assert_eq!(app.window_action(true, true), WindowAction::OpenAndFocus);
+        assert!(!app.running_in_background);
+        assert!(matches!(app.tab, Tab::Projects));
+
+        // Closing again while idle exits cleanly.
+        assert!(app.close_requested(MAIN_WINDOW));
+        assert_eq!(app.window_action(true, false), WindowAction::Quit);
+    }
+
+    #[test]
+    fn closing_during_cleanup_is_blocked_with_notice() {
+        let mut app = SweeperApp::default();
+        app.worker = Some(dummy_worker(Job::Trash));
+        assert!(!app.close_requested(MAIN_WINDOW));
+        assert!(app.notices.is_some());
+        assert!(!app.running_in_background);
+        assert!(!app.quit_requested);
+    }
 }

@@ -59,6 +59,10 @@ impl PathStamp {
         self.tree.latest
     }
 
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.tree.bytes
+    }
+
     pub(super) fn verify(&self, path: &Path) -> io::Result<bool> {
         if self.path != path {
             return Err(invalid("路径与扫描记录不符，请重新扫描"));

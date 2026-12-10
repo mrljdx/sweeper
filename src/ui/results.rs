@@ -805,12 +805,15 @@ fn value(ui: &mut Ui<'_>, pal: Palette, bytes: u64) {
 fn filtered_empty(ui: &mut Ui<'_>, pal: Palette, lang: Lang, reset: &mut bool) {
     ui.column()
         .fill()
+        .px(24)
         .justify_center()
         .items_center()
         .gap(10)
         .children(|ui| {
             ui.icon(IconName::Search).size(23).text_color(pal.muted);
             ui.text(lang.t("没有匹配的条目", "No Matching Items"))
+                .w_fill()
+                .text_align(Align::Center)
                 .text_color(pal.ink)
                 .font_semibold();
             if ui
