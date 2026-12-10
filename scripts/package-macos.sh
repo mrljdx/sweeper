@@ -84,11 +84,15 @@ bundle_version=${version%%[-+]*}
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $bundle_version" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MACOSX_DEPLOYMENT_TARGET" "$contents/Info.plist"
 /usr/bin/plutil -lint "$contents/Info.plist"
-/usr/bin/codesign --force --sign - --timestamp=none "$bundle"
+if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
+    /usr/bin/codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$bundle"
+else
+    /usr/bin/codesign --force --sign - --timestamp=none "$bundle"
+fi
 
 verify_bundle() {
     local app=$1 executable="$1/Contents/MacOS/sweeper" actual minimum
-    /usr/bin/codesign --verify --strict --verbose=2 "$app"
+    /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
     actual=$(/usr/bin/lipo -archs "$executable")
     [[ $actual == "$arch" ]] || fail "可执行文件架构应为 $arch，实际为 $actual"
     minimum=$(/usr/bin/otool -l "$executable" | awk '$1=="cmd" {build=($2=="LC_BUILD_VERSION")} build && $1=="minos" {print $2}')
@@ -111,6 +115,20 @@ if [[ $dmg == true ]]; then
         fail '镜像缺少指向 /Applications 的安装快捷方式。'
     /usr/bin/hdiutil detach "$mountpoint" >/dev/null
     mounted=false
+    if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
+        /usr/bin/codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$stage/$name"
+        if [[ -n ${APPLE_API_KEY_PATH:-} && -n ${APPLE_API_KEY_ID:-} && -n ${APPLE_API_ISSUER_ID:-} ]]; then
+            /usr/bin/xcrun notarytool submit "$stage/$name" \
+                --key "$APPLE_API_KEY_PATH" \
+                --key-id "$APPLE_API_KEY_ID" \
+                --issuer "$APPLE_API_ISSUER_ID" \
+                --wait
+            /usr/bin/xcrun stapler staple "$stage/$name"
+            /usr/bin/xcrun stapler validate "$stage/$name"
+            /usr/sbin/spctl -a -vv -t open --context context:primary-signature "$stage/$name"
+            /usr/bin/hdiutil verify "$stage/$name"
+        fi
+    fi
     [[ ! -L $dest && ( ! -e $dest || -f $dest ) ]] || fail "镜像输出位置已被其他内容占用 $dest"
     /bin/mv -fh "$stage/$name" "$dest"
 else

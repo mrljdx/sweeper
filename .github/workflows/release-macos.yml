@@ -60,6 +60,7 @@ jobs:
   build:
     name: Package macOS (arm64 + x86_64)
     needs: version
+    environment: AppStore Connect
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 60
     env:
@@ -71,6 +72,41 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.commit }}
           persist-credentials: false
+      - name: Import signing certificate and notarization key
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGNING_IDENTITY APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+            if [[ -z ${!var:-} ]]; then
+              echo "::error::Missing required secret $var in environment 'AppStore Connect'."
+              exit 1
+            fi
+          done
+
+          CERT_PATH="$RUNNER_TEMP/build-cert.p12"
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          KEYCHAIN_PATH="$RUNNER_TEMP/sweeper-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$CERT_PATH" "$KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
       - name: Install Rust targets
         run: |
           set -euo pipefail
@@ -82,7 +118,11 @@ jobs:
           set -euo pipefail
           native_target="$(rustc -vV | awk '$1 == "host:" {print $2}')"
           cargo test --locked --target "$native_target"
-      - name: Build and verify disk images
+      - name: Build, sign, and notarize disk images
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -91,6 +131,13 @@ jobs:
             bash scripts/package-macos.sh --dmg --target "$target"
             hdiutil verify "target/dist/$dmg"
           done
+      - name: Clean up signing credentials
+        if: always()
+        run: |
+          if [[ -n ${SIGNING_KEYCHAIN_PATH:-} && -f $SIGNING_KEYCHAIN_PATH ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/build-cert.p12" "$RUNNER_TEMP/AuthKey.p8"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dmg-macos
@@ -183,11 +230,11 @@ jobs:
 
           Download the `arm64.dmg` for Apple silicon or the `x86_64.dmg` for Intel.
           Open the image and drag **Sweeper** into **Applications**.
-          The apps are ad hoc signed and have not been notarized by Apple.
+          The apps are signed with Developer ID and notarized by Apple.
           To verify a download, compare its `shasum -a 256` result with `SHA256SUMS`.
 
           Apple 芯片 Mac 下载 `arm64.dmg`，Intel Mac 下载 `x86_64.dmg`。
-          打开镜像后，将 **Sweeper** 拖入 **Applications（应用程序）**。应用使用 ad hoc 签名，未经 Apple 公证。
+          打开镜像后，将 **Sweeper** 拖入 **Applications（应用程序）**。应用已使用 Developer ID 签名并通过 Apple 公证。
           NOTES
           gh release create "$tag" "$arm" "$intel" SHA256SUMS \
             --verify-tag --target "$COMMIT" --title "Sweeper $tag" --notes-file release-notes.md --generate-notes
