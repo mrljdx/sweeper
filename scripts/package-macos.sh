@@ -101,19 +101,44 @@ verify_bundle() {
 }
 verify_bundle "$bundle"
 
+detach_volume() {
+    local target=$1
+    for _ in 1 2 3 4 5; do
+        if /usr/bin/hdiutil detach -quiet "$target" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    /usr/bin/hdiutil detach -quiet -force "$target" >/dev/null
+}
+
 if [[ $dmg == true ]]; then
-    ln -s /Applications "$stage/payload/Applications"
+    writable="$stage/writable.dmg"
+    app_mb=$(/usr/bin/du -sm "$bundle" | awk '{print $1}')
+    size_mb=$((app_mb + 16))
+    /usr/bin/hdiutil create -quiet -fs HFS+ -volname Sweeper -size "${size_mb}m" "$writable"
+    mkdir -p "$mountpoint"
+    /usr/bin/hdiutil attach -quiet -readwrite -noverify -noautoopen -nobrowse \
+        -mountpoint "$mountpoint" "$writable" >/dev/null
+    mounted=true
+    /usr/bin/ditto "$bundle" "$mountpoint/Sweeper.app"
+    ln -s /Applications "$mountpoint/Applications"
+    python3 scripts/configure-dmg.py "$mountpoint" Sweeper Sweeper.app \
+        "$bundle/Contents/Resources/Sweeper.icns"
+    detach_volume "$mountpoint"
+    mounted=false
+    /usr/bin/hdiutil resize -quiet -sectors min "$writable"
     # Native LZMA compression is readable on macOS 10.15 and later.
-    /usr/bin/hdiutil create -srcfolder "$stage/payload" -volname Sweeper -fs HFS+ \
-        -format ULMO -quiet "$stage/$name"
+    /usr/bin/hdiutil convert -quiet -format ULMO -o "$stage/$name" "$writable"
     /usr/bin/hdiutil verify "$stage/$name"
-    mkdir "$mountpoint"
     /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$stage/$name" >/dev/null
     mounted=true
     verify_bundle "$mountpoint/Sweeper.app"
     [[ -L "$mountpoint/Applications" && $(readlink "$mountpoint/Applications") == /Applications ]] ||
         fail '镜像缺少指向 /Applications 的安装快捷方式。'
-    /usr/bin/hdiutil detach "$mountpoint" >/dev/null
+    [[ -f "$mountpoint/.DS_Store" && -f "$mountpoint/.background/background.tiff" && -f "$mountpoint/.VolumeIcon.icns" ]] ||
+        fail '镜像缺少窗口布局、背景图或卷图标资源。'
+    detach_volume "$mountpoint"
     mounted=false
     if [[ -n ${MACOS_SIGNING_IDENTITY:-} ]]; then
         /usr/bin/codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$stage/$name"
