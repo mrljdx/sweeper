@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner image (switch to macos-15-intel or macos-26 if macos-15 arm64 is congested)
+        description: macOS runner image (defaults to macos-15-intel to avoid arm64 runner congestion)
         required: false
-        default: macos-15
+        default: macos-15-intel
         type: choice
         options:
+          - macos-15-intel
           - macos-15
           - macos-26
-          - macos-15-intel
 
 permissions:
   contents: read
@@ -61,7 +61,7 @@ jobs:
     name: Package macOS (arm64 + x86_64)
     needs: version
     environment: AppStore Connect
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -209,8 +209,13 @@ jobs:
           # objects, which can themselves point to another tag.
           object_query='.object | [.type, .sha] | join(" ")'
           object=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq "$object_query")
+          tag_message=""
           while [[ $object == "tag "* ]]; do
-            object=$(gh api "repos/$GH_REPO/git/tags/${object#tag }" --jq "$object_query")
+            tag_sha="${object#tag }"
+            if [[ -z $tag_message ]]; then
+              tag_message=$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq '.message // ""')
+            fi
+            object=$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq "$object_query")
           done
           if [[ $object != "commit $COMMIT" ]]; then
             echo "::error::Expected $tag at commit $COMMIT, found $object."
@@ -224,17 +229,15 @@ jobs:
             exit 1
           fi
 
-          # With file arguments, gh stages a draft, uploads every asset, then publishes.
-          cat > release-notes.md <<'NOTES'
-          ## Install on macOS 13 or later
-
-          Download the `arm64.dmg` for Apple silicon or the `x86_64.dmg` for Intel.
-          Open the image and drag **Sweeper** into **Applications**.
-          The apps are signed with Developer ID and notarized by Apple.
-          To verify a download, compare its `shasum -a 256` result with `SHA256SUMS`.
-
-          Apple 芯片 Mac 下载 `arm64.dmg`，Intel Mac 下载 `x86_64.dmg`。
-          打开镜像后，将 **Sweeper** 拖入 **Applications（应用程序）**。应用已使用 Developer ID 签名并通过 Apple 公证。
-          NOTES
-          gh release create "$tag" "$arm" "$intel" SHA256SUMS \
-            --verify-tag --target "$COMMIT" --title "Sweeper $tag" --notes-file release-notes.md --generate-notes
+          # Use the annotated tag description as the primary release notes body.
+          trimmed_message="$(printf '%s' "$tag_message" | sed -e 's/[[:space:]]*$//')"
+          if [[ -n $trimmed_message ]]; then
+            printf '%s\n' "$trimmed_message" > release-notes.md
+            gh release create "$tag" "$arm" "$intel" SHA256SUMS \
+              --verify-tag --target "$COMMIT" --title "Sweeper $tag" \
+              --notes-file release-notes.md --generate-notes
+          else
+            gh release create "$tag" "$arm" "$intel" SHA256SUMS \
+              --verify-tag --target "$COMMIT" --title "Sweeper $tag" \
+              --generate-notes
+          fi
