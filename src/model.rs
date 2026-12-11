@@ -104,6 +104,7 @@ pub struct AiTempEntry {
     pub size_bytes: u64,
     pub file_count: u64,
     pub days_since_modified: u64,
+    pub needs_manual_review: bool,
 }
 
 /// 全局开发缓存条目
@@ -389,6 +390,54 @@ impl ScanSnapshot {
         self.total_project_bytes
             .saturating_add(self.total_ai_bytes)
             .saturating_add(self.total_global_bytes)
+    }
+
+    /// Smart safe selection: pre-selects low-risk rebuildable caches and idle (>=14d)
+    /// project artifacts while leaving active project builds and Gemini task backups
+    /// unchecked for manual user confirmation.
+    pub fn safe_default_paths(&self) -> HashSet<PathBuf> {
+        let mut paths = HashSet::new();
+        for project in &self.projects {
+            if project.last_modified.is_some() && project.days_since_modified >= 14 {
+                for artifact in &project.artifacts {
+                    paths.insert(artifact.path.clone());
+                }
+            }
+        }
+        for item in &self.ai_temps {
+            if !item.needs_manual_review {
+                paths.insert(item.path.clone());
+            }
+        }
+        for cache in &self.global_caches {
+            if !cache.inspect_only() {
+                paths.insert(cache.path.clone());
+            }
+        }
+        paths
+    }
+
+    /// Returns `(manual_count, manual_bytes)` for items in a category that are
+    /// intentionally left unchecked by default for user review.
+    pub fn manual_review_stats(&self, category: ScanCategory) -> (usize, u64) {
+        match category {
+            ScanCategory::Projects => self
+                .projects
+                .iter()
+                .filter(|p| p.last_modified.is_none() || p.days_since_modified < 14)
+                .flat_map(|p| &p.artifacts)
+                .fold((0, 0u64), |(n, b), a| (n + 1, b.saturating_add(a.size_bytes))),
+            ScanCategory::Ai => self
+                .ai_temps
+                .iter()
+                .filter(|a| a.needs_manual_review)
+                .fold((0, 0u64), |(n, b), a| (n + 1, b.saturating_add(a.size_bytes))),
+            ScanCategory::Global => self
+                .global_caches
+                .iter()
+                .filter(|g| g.inspect_only())
+                .fold((0, 0u64), |(n, b), g| (n + 1, b.saturating_add(g.size_bytes))),
+        }
     }
 }
 

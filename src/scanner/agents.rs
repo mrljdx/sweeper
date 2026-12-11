@@ -553,6 +553,177 @@ fn descend_backup_targets(
     }
 }
 
+fn is_random_temp_suffix(s: &str) -> bool {
+    if !(6..=10).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    (has_lower as u8 + has_upper as u8 + has_digit as u8) >= 2
+}
+
+fn is_codex_project_temp_dir(dir: &Path, name: &str) -> bool {
+    if name.starts_with('.') || !name.contains('-') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "com.apple.",
+        "org.",
+        "ssh-",
+        "tmux-",
+        "launch-",
+        "powerlog",
+        "claude",
+        "codex-arg0",
+        "codex-daemon",
+        "gemini2acp",
+        "rust-analyzer",
+        "cargo-",
+        "npm-",
+        "pnpm-",
+        "pip-",
+        "go-build",
+        "v8-compile-cache",
+        "fontconfig",
+        "sweeper-fixture-",
+        "sweeper-directory-detail-",
+        "sweeper-review-test-",
+    ];
+    if EXCLUDED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entry_count = 0usize;
+    let mut has_marker = false;
+    for entry in entries.take(64) {
+        let Ok(entry) = entry else { continue };
+        entry_count += 1;
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
+            return false;
+        }
+        let fname = entry.file_name();
+        let f = fname.to_string_lossy();
+        if f == ".lock" || f.ends_with(".lock") {
+            return false;
+        }
+        if matches!(
+            f.as_ref(),
+            ".git"
+                | "Cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "Package.swift"
+                | "go.mod"
+                | "CMakeLists.txt"
+                | "project.godot"
+                | "AGENTS.md"
+                | "CLAUDE.md"
+                | ".agents"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "pom.xml"
+                | "Makefile"
+                | "target"
+                | "build"
+                | "dist"
+                | "DerivedData"
+                | "node_modules"
+                | "out"
+        ) || f.ends_with(".app")
+            || f.ends_with(".dSYM")
+            || f.ends_with(".xcresult")
+            || f.ends_with(".dmg")
+            || f.ends_with(".zip")
+            || f.ends_with(".log")
+            || f.ends_with(".png")
+            || f.ends_with(".ipa")
+            || f.ends_with(".apk")
+        {
+            has_marker = true;
+        }
+    }
+    if entry_count == 0 {
+        return false;
+    }
+
+    let has_dot_mktemp = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, suffix)| stem.contains('-') && is_random_temp_suffix(suffix));
+    if has_dot_mktemp {
+        #[cfg(unix)]
+        let private_mode = fs::symlink_metadata(dir).is_ok_and(|m| (m.mode() & 0o777) == 0o700);
+        #[cfg(not(unix))]
+        let private_mode = false;
+        if has_marker || private_mode {
+            return true;
+        }
+    }
+
+    let has_dash_mktemp = name
+        .rsplit_once('-')
+        .is_some_and(|(stem, suffix)| !stem.is_empty() && is_random_temp_suffix(suffix));
+    if has_dash_mktemp && has_marker {
+        return true;
+    }
+
+    if !has_marker {
+        return false;
+    }
+    let mut segments = lower.split('-');
+    let _first = segments.next();
+    segments.any(|seg| {
+        matches!(
+            seg,
+            "check"
+                | "qa"
+                | "smoke"
+                | "verify"
+                | "validation"
+                | "probe"
+                | "release"
+                | "isolated"
+                | "final"
+                | "commit"
+                | "staged"
+                | "rebase"
+                | "showcase"
+                | "devices"
+                | "ios"
+                | "macos"
+                | "android"
+                | "build"
+                | "dist"
+                | "tmp"
+                | "temp"
+                | "scratch"
+                | "worktree"
+                | "wt"
+                | "test"
+                | "tests"
+                | "proof"
+                | "preview"
+                | "demo"
+                | "bench"
+                | "icon"
+                | "ui"
+                | "layout"
+                | "plan"
+        ) || seg
+            .strip_prefix("wave")
+            .is_some_and(|rest| rest.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    })
+}
+
 pub(super) fn system_temps(
     root: &Path,
     detected: &[AiToolKind],
@@ -591,6 +762,15 @@ pub(super) fn system_temps(
                     progress,
                 ));
             }
+        } else if ft.is_dir()
+            && detected.contains(&AiToolKind::Codex)
+            && own_item(&path)
+            && is_codex_project_temp_dir(&path, &n)
+        {
+            result.push(Candidate {
+                path,
+                source: Source::AiTmpDir(AiToolKind::Codex, "Codex 临时项目目录 (/tmp)"),
+            });
         }
     }
     result
@@ -606,6 +786,7 @@ pub fn english_agent_reason(reason: &str) -> &str {
         "应用缓存" => "Application cache",
         "系统临时任务 · 名称匹配" => "System temporary task · name match",
         "Codex 任务临时文件" => "Codex temporary task output",
+        "Codex 临时项目目录 (/tmp)" => "Codex temporary project dir (/tmp)",
         "Claude 后台任务输出" => "Claude background task output",
         "Gemini 工具输出" => "Gemini tool output",
         "Gemini 任务备份与工作区" => "Gemini task backup & workspace",

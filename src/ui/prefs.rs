@@ -29,11 +29,12 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct UserPrefs {
     pub(super) theme_mode: ThemeMode,
     pub(super) lang: Lang,
     pub(super) sidebar_collapsed: bool,
+    pub(super) last_workspace: Option<PathBuf>,
 }
 
 impl UserPrefs {
@@ -58,6 +59,9 @@ impl UserPrefs {
                     ("lang", "zh") => prefs.lang = Lang::ZhCn,
                     ("sidebar", "collapsed") => prefs.sidebar_collapsed = true,
                     ("sidebar", "expanded") => prefs.sidebar_collapsed = false,
+                    ("workspace", path) if !path.is_empty() => {
+                        prefs.last_workspace = Some(PathBuf::from(path));
+                    }
                     _ => {}
                 }
             }
@@ -65,7 +69,29 @@ impl UserPrefs {
         prefs
     }
 
-    fn save(self) -> io::Result<()> {
+    pub(super) fn resolved_workspace(&self) -> Option<PathBuf> {
+        if let Some(path) = self.last_workspace.as_ref().filter(|p| p.is_dir()) {
+            return Some(path.clone());
+        }
+        let home = dirs::home_dir()?;
+        for candidate in [
+            "Workspace",
+            "Projects",
+            "Code",
+            "Developer",
+            "dev",
+            "src",
+            "repos",
+        ] {
+            let path = home.join(candidate);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn save(&self) -> io::Result<()> {
         let path = Self::file_path()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "preferences directory"))?;
         let dir = path.parent().expect("preferences file has a parent");
@@ -93,6 +119,12 @@ impl UserPrefs {
                 "expanded"
             };
             writeln!(file, "theme={theme}\nlang={lang}\nsidebar={sidebar}")?;
+            if let Some(ws) = &self.last_workspace {
+                let raw = ws.to_string_lossy();
+                if !raw.contains('\n') && !raw.contains('\r') {
+                    writeln!(file, "workspace={raw}")?;
+                }
+            }
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -115,7 +147,7 @@ impl SweeperApp {
     }
 
     pub(super) fn preferences(&mut self, ui: &mut Ui<'_>) {
-        let original = self.prefs;
+        let original = self.prefs.clone();
         let lang = original.lang;
         let pal = self.palette();
         let compact = ui.available_width() < 720.;

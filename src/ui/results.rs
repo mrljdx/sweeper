@@ -91,6 +91,7 @@ struct Item<'a> {
     files: u64,
     age: Option<u64>,
     allow_vcs: bool,
+    needs_manual_review: bool,
 }
 
 impl Item<'_> {
@@ -138,6 +139,7 @@ pub(super) fn results(ui: &mut Ui<'_>, app: &mut SweeperApp) {
                     files: item.file_count,
                     age: Some(item.days_since_modified),
                     allow_vcs: item.stamp.allows_vcs(),
+                    needs_manual_review: item.needs_manual_review,
                 });
             ui.key(tool, |ui| {
                 ai_files(
@@ -419,6 +421,7 @@ fn projects(
                         files: a.file_count,
                         age: None,
                         allow_vcs: false,
+                        needs_manual_review: false,
                     };
                     ui.key(&a.path, |ui| {
                         item_row(ui, pal, lang, &item, true, checked, &mut state.detail)
@@ -727,13 +730,20 @@ fn item_row(
                         .w_fill()
                         .truncate();
                     if item.age.is_some() && !nested {
-                        let source = item.source_description();
+                        let mut source = item.source_description();
+                        if item.needs_manual_review {
+                            source.push_str(lang.t("  ·  需手动确认", "  ·  Manual review"));
+                        }
                         ui.text(&source)
                             .w_fill()
                             .truncate()
                             .tooltip(&source)
                             .text_size(12)
-                            .text_color(pal.muted);
+                            .text_color(if item.needs_manual_review {
+                                pal.ochre
+                            } else {
+                                pal.muted
+                            });
                     }
                     let path = item.path.display().to_string();
                     ui.text(&path)

@@ -101,7 +101,7 @@ impl SweeperApp {
             return;
         }
         self.auto_scanned_page = None;
-        if self.worker.is_none() {
+        if self.worker.is_none() && !self.startup_scan_pending {
             self.auto_scanned_page = Some(category);
             if !self
                 .snapshot
@@ -168,12 +168,17 @@ impl SweeperApp {
         self.checked_paths
             .retain(|p| existing.contains(p.as_path()));
         self.failed.retain(|p, _| existing.contains(p.as_path()));
-        if category == ScanCategory::Projects
-            && let Some(root) = snap.metrics(category).and_then(|m| m.workspace.clone())
-        {
-            self.root = Some(root);
-        }
+        let project_root = (category == ScanCategory::Projects)
+            .then(|| snap.metrics(category).and_then(|m| m.workspace.clone()))
+            .flatten();
         self.browse.reset_unavailable_filters(category, snap);
+        if let Some(root) = project_root {
+            self.root = Some(root.clone());
+            if self.prefs.last_workspace.as_ref() != Some(&root) {
+                self.prefs.last_workspace = Some(root);
+                self.save_preferences();
+            }
+        }
         let (_, label, _, _) = info(category, lang, pal);
         let title = if lang.is_en() {
             format!("{label} Scan Complete")

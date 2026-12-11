@@ -1,85 +1,206 @@
 use super::*;
-use cpui::{Align, FileDialog, IconName as Icon, Ui};
+use cpui::{Align, CursorIcon, FileDialog, IconName as Icon, Ui};
+
+struct CategoryOverview {
+    category: ScanCategory,
+    count: usize,
+    bytes: u64,
+    selected_count: usize,
+    selected_bytes: u64,
+    review_count: usize,
+    review_bytes: u64,
+}
 
 impl SweeperApp {
     pub(super) fn setup(&mut self, ui: &mut Ui<'_>) {
+        if self.snapshot.is_some() {
+            self.setup_dashboard(ui);
+        } else {
+            self.setup_initial(ui);
+        }
+    }
+
+    fn setup_dashboard(&mut self, ui: &mut Ui<'_>) {
         let pal = self.palette();
         let lang = self.prefs.lang;
-        let compact = ui.available_width() < 720.;
+        let compact = ui.available_width() < 760.;
         let padding = if compact { 20 } else { 28 };
+
+        let (total_bytes, total_items, scan_duration, cards, selected_count, selected_bytes, review_count, review_bytes) = {
+            let Some(snap) = self.snapshot.as_ref() else {
+                return;
+            };
+            let mut cards = Vec::with_capacity(3);
+            let mut sel_count = 0usize;
+            let mut sel_bytes = 0u64;
+            let mut rev_count = 0usize;
+            let mut rev_bytes = 0u64;
+            for category in ScanCategory::ALL {
+                let (mut count, mut bytes, mut c_sel, mut b_sel) = (0usize, 0u64, 0usize, 0u64);
+                for (path, stamp) in snap.entries_in(category) {
+                    let sz = stamp.size_bytes();
+                    count += 1;
+                    bytes = bytes.saturating_add(sz);
+                    if self.checked_paths.contains(path) {
+                        c_sel += 1;
+                        b_sel = b_sel.saturating_add(sz);
+                    }
+                }
+                let (rc, rb) = snap.manual_review_stats(category);
+                sel_count += c_sel;
+                sel_bytes = sel_bytes.saturating_add(b_sel);
+                rev_count += rc;
+                rev_bytes = rev_bytes.saturating_add(rb);
+                cards.push(CategoryOverview {
+                    category,
+                    count,
+                    bytes,
+                    selected_count: c_sel,
+                    selected_bytes: b_sel,
+                    review_count: rc,
+                    review_bytes: rb,
+                });
+            }
+            let total_items: usize = cards.iter().map(|c| c.count).sum();
+            (
+                snap.grand_total_bytes(),
+                total_items,
+                snap.scan_duration,
+                cards,
+                sel_count,
+                sel_bytes,
+                rev_count,
+                rev_bytes,
+            )
+        };
+
+        let mut rescan = false;
+        let mut open_trash = false;
+        let mut target_tab: Option<Tab> = None;
+
         ui.scroll().fill().p(padding).gap(18).children(|ui| {
-            let name = self
-                .root
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(|s| s.to_string_lossy());
+            // Hero overview card (Lemon / Vorssaint style)
             ui.row()
                 .w_fill()
                 .items_center()
                 .px(if compact { 20 } else { 26 })
-                .py(16)
+                .py(20)
                 .gap(16)
                 .rounded(16)
                 .bg(pal.hero_bg)
                 .children(|ui| {
                     ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text(lang.t("扫描位置", "Scan location"))
+                        let eyebrow = if lang.is_en() {
+                            format!(
+                                "One-click scan complete · Took {}",
+                                lang.duration_short(scan_duration)
+                            )
+                        } else {
+                            format!(
+                                "一键全盘扫描完成 · 耗时 {}",
+                                lang.duration_short(scan_duration)
+                            )
+                        };
+                        ui.text(eyebrow)
                             .text_size(12)
                             .font_semibold()
                             .text_color(pal.mint);
-                        let title = name.as_deref().unwrap_or(if self.root.is_some() {
-                            lang.t("已选文件夹", "Selected Folder")
+
+                        let headline = if total_items == 0 {
+                            lang.t("磁盘状态良好", "All Clean").to_owned()
                         } else {
-                            lang.t("项目文件夹", "Project folder")
-                        });
-                        ui.heading(title)
+                            format_bytes(total_bytes)
+                        };
+                        ui.heading(headline)
                             .font_bold()
-                            .text_size(if compact { 26 } else { 30 })
-                            .text_color(pal.hero_ink)
-                            .truncate();
-                        let hint = self
-                            .root
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| {
-                                lang.t(
-                                    "可将项目或工作区文件夹拖到这里。",
-                                    "Drop a project or workspace folder here.",
+                            .text_size(if compact { 30 } else { 36 })
+                            .text_color(pal.hero_ink);
+
+                        let summary = if total_items == 0 {
+                            lang.t(
+                                "未发现可清理的构建产物、开发缓存或 AI 临时文件。",
+                                "No reclaimable build artifacts, dev caches, or AI temp files found.",
+                            )
+                            .to_owned()
+                        } else if selected_count > 0 && review_count > 0 {
+                            if lang.is_en() {
+                                format!(
+                                    "{} safe items pre-selected ({}) · {} high-risk or recent items ({}) left for manual review",
+                                    selected_count,
+                                    format_bytes(selected_bytes),
+                                    review_count,
+                                    format_bytes(review_bytes),
                                 )
-                                .into()
-                            });
-                        ui.text(&hint)
-                            .text_color(pal.hero_sub)
-                            .truncate()
-                            .tooltip(&hint);
-                        ui.row().pt(5).gap(8).children(|ui| {
-                            let label = if self.root.is_some() {
-                                lang.t("更换文件夹", "Change Folder")
                             } else {
-                                lang.t("选择文件夹", "Choose Folder")
-                            };
-                            if ui.button(label).icon(Icon::FolderOpen).clicked() {
-                                let mut dialog = FileDialog::open_folder().title(
-                                    lang.t("选择项目扫描文件夹", "Choose Project Workspace Folder"),
-                                );
-                                if let Some(p) = &self.root {
-                                    dialog = dialog.directory(p);
-                                }
-                                ui.show_file_dialog("root-folder", dialog);
+                                format!(
+                                    "已智能勾选 {selected_count} 项安全项（{}）· 另有 {review_count} 项高风险或近期项（{}）留待手动确认",
+                                    format_bytes(selected_bytes),
+                                    format_bytes(review_bytes),
+                                )
                             }
+                        } else if selected_count > 0 {
+                            if lang.is_en() {
+                                format!(
+                                    "{} safe items pre-selected ({}) · Restorable from Trash",
+                                    selected_count,
+                                    format_bytes(selected_bytes),
+                                )
+                            } else {
+                                format!(
+                                    "已智能勾选 {selected_count} 项安全项（{}）· 移入回收站后仍可恢复",
+                                    format_bytes(selected_bytes),
+                                )
+                            }
+                        } else if review_count > 0 {
+                            if lang.is_en() {
+                                format!(
+                                    "{} items ({}) require manual review before cleaning.",
+                                    review_count,
+                                    format_bytes(review_bytes),
+                                )
+                            } else {
+                                format!(
+                                    "发现 {review_count} 项高风险或近期项（{}），请点击下方分类自行勾选。",
+                                    format_bytes(review_bytes),
+                                )
+                            }
+                        } else if lang.is_en() {
+                            format!(
+                                "{} found across all categories. Select items below to clean.",
+                                lang.count_items(total_items)
+                            )
+                        } else {
+                            format!("共发现 {total_items} 项可清理内容，可点击下方分类勾选。")
+                        };
+                        ui.text(summary)
+                            .text_size(13)
+                            .text_color(pal.hero_sub);
+
+                        ui.row().pt(8).gap(10).children(|ui| {
+                            let clean_label = if selected_count > 0 {
+                                if lang.is_en() {
+                                    format!("One-Click Clean ({})", format_bytes(selected_bytes))
+                                } else {
+                                    format!("一键清理 ({})", format_bytes(selected_bytes))
+                                }
+                            } else {
+                                lang.t("一键清理", "One-Click Clean").to_owned()
+                            };
                             if ui
-                                .button(lang.t("输入路径", "Enter Path"))
-                                .icon(Icon::Keyboard)
-                                .icon_only()
-                                .tooltip(lang.t("手动输入路径", "Type folder path"))
+                                .button(clean_label)
+                                .primary()
+                                .icon(Icon::Trash)
+                                .disabled(selected_count == 0)
                                 .clicked()
                             {
-                                self.manual_path = Some(
-                                    self.root
-                                        .as_ref()
-                                        .map(|p| p.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                );
+                                open_trash = true;
+                            }
+                            if ui
+                                .button(lang.t("重新扫描", "Rescan"))
+                                .icon(Icon::Refresh)
+                                .clicked()
+                            {
+                                rescan = true;
                             }
                         });
                     });
@@ -87,29 +208,172 @@ impl SweeperApp {
                         storage_illustration(ui, pal);
                     }
                 });
-            if let Some(input) = &mut self.manual_path {
-                let mut use_path = None;
-                let mut cancel = false;
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.text_input(input)
-                        .autofocus()
-                        .placeholder(lang.t("文件夹路径", "Folder path"))
-                        .aria_label(lang.t("扫描路径", "Scan path"));
-                    if ui.button(lang.t("使用路径", "Use Path")).clicked() {
-                        use_path = Some(PathBuf::from(&*input));
-                    }
-                    cancel = ui.button(lang.t("取消", "Cancel")).ghost().clicked();
+
+            // 3-Column Category Overview Grid
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.heading(lang.t("分类概览", "Categories"))
+                        .text_size(17)
+                        .text_color(pal.ink);
+                    ui.spacer();
+                    ui.text(lang.t(
+                        "点击卡片查看明细或勾选高风险项",
+                        "Click a card to inspect details or select manual-review items",
+                    ))
+                    .text_size(12)
+                    .text_color(pal.muted);
                 });
-                if cancel {
-                    self.manual_path = None;
+
+                if compact {
+                    ui.column().w_fill().gap(10).children(|ui| {
+                        for card in &cards {
+                            if category_card(ui, pal, lang, card) {
+                                target_tab = Some(Tab::from(card.category));
+                            }
+                        }
+                    });
+                } else {
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        for card in &cards {
+                            if category_card(ui, pal, lang, card) {
+                                target_tab = Some(Tab::from(card.category));
+                            }
+                        }
+                    });
                 }
-                if let Some(p) = use_path {
-                    self.set_root(p);
+            });
+
+            // Compact Workspace Bar
+            self.workspace_bar(ui, pal, lang, &mut rescan);
+        });
+
+        // Bottom Sticky Action Bar
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .items_center()
+            .bg(pal.surface)
+            .px(padding)
+            .py(12)
+            .gap(10)
+            .children(|ui| {
+                ui.icon(Icon::ShieldCheck).text_color(pal.accent).size(17);
+                let footer_text = if selected_count > 0 {
+                    if lang.is_en() {
+                        format!(
+                            "{} selected · {} (safe items pre-selected, restorable from Trash)",
+                            lang.count_items(selected_count),
+                            format_bytes(selected_bytes),
+                        )
+                    } else {
+                        format!(
+                            "已选 {selected_count} 项 · {}（默认仅勾选安全项，移入回收站可恢复）",
+                            format_bytes(selected_bytes),
+                        )
+                    }
+                } else {
+                    lang.t(
+                        "高风险项默认不勾选，可进入各分类自主选择。",
+                        "High-risk items stay unchecked by default; review each category to select.",
+                    )
+                    .to_owned()
+                };
+                ui.column().w_fill().children(|ui| {
+                    ui.text(footer_text)
+                        .text_color(pal.muted)
+                        .text_size(13)
+                        .truncate();
+                });
+                if ui
+                    .button(lang.t("查看清单", "Review Queue"))
+                    .outline()
+                    .icon_end(Icon::ArrowRight)
+                    .disabled(selected_count == 0)
+                    .clicked()
+                {
+                    target_tab = Some(Tab::Queue);
                 }
-            }
+                if ui
+                    .button(lang.t("一键清理", "One-Click Clean"))
+                    .primary()
+                    .icon(Icon::Trash)
+                    .disabled(selected_count == 0)
+                    .clicked()
+                {
+                    open_trash = true;
+                }
+            });
+
+        if let Some(tab) = target_tab {
+            self.tab = tab;
+        }
+        if open_trash {
+            ui.open_dialog("trash");
+        }
+        if rescan {
+            self.start_scan(ui);
+        }
+    }
+
+    fn setup_initial(&mut self, ui: &mut Ui<'_>) {
+        let pal = self.palette();
+        let lang = self.prefs.lang;
+        let compact = ui.available_width() < 720.;
+        let padding = if compact { 20 } else { 28 };
+        let mut rescan = false;
+
+        ui.scroll().fill().p(padding).gap(18).children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .px(if compact { 20 } else { 26 })
+                .py(20)
+                .gap(16)
+                .rounded(16)
+                .bg(pal.hero_bg)
+                .children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text(lang.t("开发与 AI 空间体检", "Dev & AI Storage Check"))
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(pal.mint);
+                        ui.heading(lang.t("一键全盘扫描", "One-Click Full Scan"))
+                            .font_bold()
+                            .text_size(if compact { 26 } else { 32 })
+                            .text_color(pal.hero_ink);
+                        ui.text(lang.t(
+                            "一次扫描项目产物、工具链缓存与 AI 临时文件，自动区分安全项与高风险项。",
+                            "Scan build artifacts, dev caches, and AI temp files in one pass with smart risk tiers.",
+                        ))
+                        .text_size(13)
+                        .text_color(pal.hero_sub);
+                        ui.row().pt(8).gap(8).children(|ui| {
+                            if ui
+                                .button(lang.t("一键扫描", "Scan Now"))
+                                .primary()
+                                .icon(Icon::Refresh)
+                                .disabled(
+                                    self.manual_path.is_some()
+                                        || (self.root.is_none()
+                                            && !self.options.include_ai
+                                            && !self.options.include_global),
+                                )
+                                .clicked()
+                            {
+                                rescan = true;
+                            }
+                        });
+                    });
+                    if !compact {
+                        storage_illustration(ui, pal);
+                    }
+                });
+
+            self.workspace_bar(ui, pal, lang, &mut rescan);
+
             ui.column().w_fill().gap(10).children(|ui| {
                 ui.heading(lang.t("扫描范围", "Scan Scope"))
-                    .text_size(18)
+                    .text_size(17)
                     .text_color(pal.ink);
                 ui.column()
                     .w_fill()
@@ -123,28 +387,16 @@ impl SweeperApp {
                             lang,
                             ScanCategory::Projects,
                             lang.t(
-                                "文件夹中的依赖与构建输出",
-                                "Dependencies and build outputs in this folder",
+                                "项目文件夹中的依赖与构建输出（闲置 14 天以上默认勾选）",
+                                "Dependencies and build outputs (idle 14+ days pre-selected)",
                             ),
                             |ui, _| {
-                                ui.text(lang.t("始终扫描", "Always on"))
-                                    .text_sm()
-                                    .text_color(pal.muted);
-                            },
-                        );
-                        ui.separator();
-                        scope_row(
-                            ui,
-                            pal,
-                            lang,
-                            ScanCategory::Ai,
-                            lang.t(
-                                "本机 AI 工具的缓存与临时文件",
-                                "Local AI tool caches and temporary files",
-                            ),
-                            |ui, title| {
-                                ui.switch(&mut self.options.include_ai, "")
-                                    .aria_label(title);
+                                let label = if self.root.is_some() {
+                                    lang.t("已启用", "Enabled")
+                                } else {
+                                    lang.t("未选择目录", "No folder")
+                                };
+                                ui.text(label).text_sm().text_color(pal.muted);
                             },
                         );
                         ui.separator();
@@ -158,27 +410,29 @@ impl SweeperApp {
                                 "Shared toolchain dependencies and downloads",
                             ),
                             |ui, title| {
-                                let browse =
-                                    lang.t("按语言浏览开发缓存", "Browse dev caches by language");
-                                if ui
-                                    .button(browse)
-                                    .icon(Icon::Folders)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .tooltip(browse)
-                                    .aria_label(browse)
-                                    .clicked()
-                                {
-                                    self.tab = Tab::Global;
-                                }
                                 ui.switch(&mut self.options.include_global, "")
+                                    .aria_label(title);
+                            },
+                        );
+                        ui.separator();
+                        scope_row(
+                            ui,
+                            pal,
+                            lang,
+                            ScanCategory::Ai,
+                            lang.t(
+                                "本机 AI 工具缓存、Codex /tmp 临时目录与 Gemini 任务备份",
+                                "Local AI caches, Codex /tmp project dirs, and Gemini task backups",
+                            ),
+                            |ui, title| {
+                                ui.switch(&mut self.options.include_ai, "")
                                     .aria_label(title);
                             },
                         );
                     });
             });
         });
+
         ui.separator();
         ui.row()
             .w_fill()
@@ -190,24 +444,130 @@ impl SweeperApp {
             .children(|ui| {
                 ui.icon(Icon::ShieldCheck).text_color(pal.accent).size(17);
                 ui.column().w_fill().children(|ui| {
-                    ui.text(lang.t("清理前可逐项确认", "Review each item before cleaning"))
-                        .text_color(pal.muted)
-                        .text_size(13);
+                    ui.text(lang.t(
+                        "扫描完成后自动勾选安全项，高风险项留待您手动确认。",
+                        "Safe items are pre-selected after scan; high-risk items require manual confirmation.",
+                    ))
+                    .text_color(pal.muted)
+                    .text_size(13);
                 });
                 if ui
                     .button(lang.t("开始扫描", "Start Scan"))
                     .icon_end(Icon::ArrowRight)
                     .primary()
-                    .disabled(self.root.is_none() || self.manual_path.is_some())
+                    .disabled(
+                        self.manual_path.is_some()
+                            || (self.root.is_none()
+                                && !self.options.include_ai
+                                && !self.options.include_global),
+                    )
                     .clicked()
                 {
-                    if self.checked_paths.is_empty() {
-                        self.start_scan(ui);
-                    } else {
-                        ui.open_dialog("replace-selection");
-                    }
+                    rescan = true;
                 }
             });
+
+        if rescan {
+            self.start_scan(ui);
+        }
+    }
+
+    fn workspace_bar(&mut self, ui: &mut Ui<'_>, pal: Palette, lang: Lang, rescan: &mut bool) {
+        ui.column().w_fill().gap(8).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(12)
+                .gap(12)
+                .items_center()
+                .rounded(12)
+                .bg(pal.surface)
+                .border(1, pal.line)
+                .children(|ui| {
+                    tile(ui, Icon::Folder, pal.accent, pal.accent_tint, 34);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(lang.t("项目工作区", "Project Workspace"))
+                            .text_size(13)
+                            .font_semibold()
+                            .text_color(pal.ink);
+                        let hint = self
+                            .root
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| {
+                                lang.t(
+                                    "未指定项目文件夹（当前仅扫描开发缓存与 AI 缓存，可拖入文件夹）",
+                                    "No workspace folder set (scanning dev & AI caches only; drop a folder here)",
+                                )
+                                .into()
+                            });
+                        ui.text(&hint)
+                            .text_size(12)
+                            .text_color(pal.muted)
+                            .truncate()
+                            .tooltip(&hint);
+                    });
+                    let btn_label = if self.root.is_some() {
+                        lang.t("更换文件夹", "Change Folder")
+                    } else {
+                        lang.t("选择文件夹", "Choose Folder")
+                    };
+                    if ui
+                        .button(btn_label)
+                        .small()
+                        .outline()
+                        .icon(Icon::FolderOpen)
+                        .clicked()
+                    {
+                        let mut dialog = FileDialog::open_folder().title(
+                            lang.t("选择项目扫描文件夹", "Choose Project Workspace Folder"),
+                        );
+                        if let Some(p) = &self.root {
+                            dialog = dialog.directory(p);
+                        }
+                        ui.show_file_dialog("root-folder", dialog);
+                    }
+                    if ui
+                        .button(lang.t("输入路径", "Enter Path"))
+                        .small()
+                        .ghost()
+                        .icon(Icon::Keyboard)
+                        .icon_only()
+                        .tooltip(lang.t("手动输入路径", "Type folder path"))
+                        .clicked()
+                    {
+                        self.manual_path = Some(
+                            self.root
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        );
+                    }
+                });
+
+            if let Some(input) = &mut self.manual_path {
+                let mut use_path = None;
+                let mut cancel = false;
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text_input(input)
+                        .autofocus()
+                        .placeholder(lang.t("文件夹路径", "Folder path"))
+                        .aria_label(lang.t("扫描路径", "Scan path"));
+                    if ui.button(lang.t("使用路径", "Use Path")).small().clicked() {
+                        use_path = Some(PathBuf::from(&*input));
+                    }
+                    cancel = ui.button(lang.t("取消", "Cancel")).small().ghost().clicked();
+                });
+                if cancel {
+                    self.manual_path = None;
+                }
+                if let Some(p) = use_path
+                    && self.set_root(p)
+                {
+                    *rescan = true;
+                }
+            }
+        });
     }
 
     pub(super) fn busy_view(&mut self, ui: &mut Ui<'_>) {
@@ -261,7 +621,8 @@ impl SweeperApp {
                     format!("正在扫描{label}")
                 }
             } else {
-                lang.t("正在扫描文件", "Scanning Files").to_owned()
+                lang.t("正在一键全盘扫描", "Scanning All Categories")
+                    .to_owned()
             };
             ui.heading(title)
                 .w_fill()
@@ -343,6 +704,103 @@ impl SweeperApp {
             ui.request_repaint_after(Duration::from_millis(33));
         });
     }
+}
+
+fn category_card(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
+    card: &CategoryOverview,
+) -> bool {
+    let (icon, title, accent, tint) = category::info(card.category, lang, pal);
+    let (_, response) = ui
+        .column()
+        .w_fill()
+        .p(16)
+        .gap(10)
+        .rounded(12)
+        .bg(pal.surface)
+        .border(1, pal.line)
+        .hover(|s| s.border(1, accent))
+        .children_with_response(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                tile(ui, icon, accent, tint, 36);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(title)
+                        .text_size(15)
+                        .font_semibold()
+                        .text_color(pal.ink);
+                    ui.text(lang.count_items(card.count))
+                        .text_size(12)
+                        .text_color(pal.muted);
+                });
+                ui.icon(Icon::ChevronRight).size(15).text_color(pal.muted);
+            });
+
+            ui.text(format_bytes(card.bytes))
+                .text_size(24)
+                .font_bold()
+                .text_color(if card.bytes > 0 { accent } else { pal.muted });
+
+            ui.column().w_fill().gap(3).children(|ui| {
+                if card.count == 0 {
+                    ui.text(lang.t("未发现可清理项", "Nothing to clean"))
+                        .text_size(12)
+                        .text_color(pal.muted);
+                } else {
+                    let safe_line = if card.selected_count > 0 {
+                        if lang.is_en() {
+                            format!(
+                                "{} selected · {}",
+                                card.selected_count,
+                                format_bytes(card.selected_bytes)
+                            )
+                        } else {
+                            format!(
+                                "已选 {} 项安全项 · {}",
+                                card.selected_count,
+                                format_bytes(card.selected_bytes)
+                            )
+                        }
+                    } else {
+                        lang.t("未勾选条目", "None selected").to_owned()
+                    };
+                    ui.text(safe_line)
+                        .text_size(12)
+                        .text_color(if card.selected_count > 0 {
+                            pal.accent
+                        } else {
+                            pal.muted
+                        })
+                        .truncate();
+
+                    if card.review_count > 0 {
+                        let review_line = if lang.is_en() {
+                            format!(
+                                "{} manual review · {}",
+                                card.review_count,
+                                format_bytes(card.review_bytes)
+                            )
+                        } else {
+                            format!(
+                                "{} 项需手动确认 · {}",
+                                card.review_count,
+                                format_bytes(card.review_bytes)
+                            )
+                        };
+                        ui.text(review_line)
+                            .text_size(12)
+                            .text_color(pal.ochre)
+                            .truncate();
+                    }
+                }
+            });
+        });
+
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response.clicked()
 }
 
 fn scan_stat(ui: &mut Ui<'_>, pal: Palette, label: &str, value: &str, color: cpui::Color) {

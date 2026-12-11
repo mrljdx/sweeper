@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::cleaner::{self, CleanupReport, TrashFailure};
 use crate::history::{Batch, History, SpaceProbe};
 use crate::model::{ScanCategory, ScanSnapshot, format_bytes};
-use crate::scanner::{ScanOptions, ScanProgress, scan_all, scan_category};
+use crate::scanner::{ScanOptions, ScanProgress, scan_all_optional, scan_category};
 use cpui::{App, AppControl, Attention, FileDialogOutcome, IconName as Icon, Options, Ui, Window};
 use i18n::Lang;
 use prefs::UserPrefs;
@@ -113,6 +113,7 @@ struct SweeperApp {
     prefs: UserPrefs,
     root: Option<PathBuf>,
     options: ScanOptions,
+    startup_scan_pending: bool,
     scope_form: Option<category::ScopeForm>,
     history: History,
     history_warning: Option<String>,
@@ -197,19 +198,20 @@ impl SweeperApp {
         self.notices = None;
     }
 
-    fn start_scan(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn start_scan(&mut self, ui: &mut Ui<'_>) {
         if self.worker.is_some() {
             return;
         }
-        let Some(root) = self.root.clone() else {
+        let root = self.root.clone();
+        if root.is_none() && !self.options.include_ai && !self.options.include_global {
             return;
-        };
+        }
         let options = self.options.clone();
         self.progress = Arc::new(ScanProgress::default());
         let progress = self.progress.clone();
         self.tab = Tab::Setup;
         self.run_worker(ui, Job::Scan, move || {
-            Finished::Scan(scan_all(&root, options, progress))
+            Finished::Scan(scan_all_optional(root.as_deref(), options, progress))
         });
     }
 
@@ -271,10 +273,14 @@ impl SweeperApp {
                     .sum::<usize>()
                     + snap.ai_temps.len()
                     + snap.global_caches.len();
+                let scope_label = if snap.workspace_root.as_os_str().is_empty() {
+                    lang.t("本机开发与 AI 缓存", "Local Dev & AI Caches").to_owned()
+                } else {
+                    snap.workspace_root.display().to_string()
+                };
                 let detail = if lang.is_en() {
                     format!(
-                        "{}\n{} · {} · {:.1}s · {} skipped",
-                        snap.workspace_root.display(),
+                        "{scope_label}\n{} · {} · {:.1}s · {} skipped",
                         lang.count_items(count),
                         format_bytes(snap.grand_total_bytes()),
                         snap.scan_duration.as_secs_f64(),
@@ -282,8 +288,7 @@ impl SweeperApp {
                     )
                 } else {
                     format!(
-                        "{}\n{} 个条目 · {} · {:.1} 秒 · 跳过 {} 处",
-                        snap.workspace_root.display(),
+                        "{scope_label}\n{} 个条目 · {} · {:.1} 秒 · 跳过 {} 处",
                         count,
                         format_bytes(snap.grand_total_bytes()),
                         snap.scan_duration.as_secs_f64(),
@@ -301,19 +306,11 @@ impl SweeperApp {
                         format!("扫描已完成，{} 处未能完整读取或校验。", snap.skipped_paths)
                     }
                 });
-                self.checked_paths.clear();
+                self.checked_paths = snap.safe_default_paths();
                 self.failed.clear();
                 self.browse = Default::default();
                 self.ai_view = Default::default();
-                self.tab = if !snap.projects.is_empty() {
-                    Tab::Projects
-                } else if !snap.ai_temps.is_empty() {
-                    Tab::Ai
-                } else if !snap.global_caches.is_empty() {
-                    Tab::Global
-                } else {
-                    Tab::Projects
-                };
+                self.tab = Tab::Setup;
                 let summary = ScanSummary::new(&snap, &ScanCategory::ALL, self.tab);
                 self.snapshot = Some(snap);
                 return Some(summary);
@@ -461,14 +458,15 @@ impl SweeperApp {
         if self.tab != Tab::Setup || self.worker.is_some() {
             return;
         }
+        let mut changed = false;
         match ui.file_dialog_outcome("root-folder") {
-            Some(FileDialogOutcome::Chosen([p])) => self.set_root(p.clone()),
+            Some(FileDialogOutcome::Chosen([p])) => changed = self.set_root(p.clone()),
             Some(FileDialogOutcome::Unavailable) => self.manual_path = Some(String::new()),
             _ => {}
         }
         if !ui.is_dialog_open("replace-selection") && !ui.dropped_files().is_empty() {
             match ui.dropped_files() {
-                [path] if path.is_dir() => self.set_root(path.clone()),
+                [path] if path.is_dir() => changed = self.set_root(path.clone()),
                 _ => {
                     self.notices = Some(
                         self.prefs
@@ -479,13 +477,21 @@ impl SweeperApp {
                 }
             }
         }
+        if changed {
+            self.start_scan(ui);
+        }
     }
 
-    fn set_root(&mut self, path: PathBuf) {
+    pub(super) fn set_root(&mut self, path: PathBuf) -> bool {
         if path.is_dir() {
-            self.root = Some(path);
+            self.root = Some(path.clone());
+            if self.prefs.last_workspace.as_ref() != Some(&path) {
+                self.prefs.last_workspace = Some(path);
+                self.save_preferences();
+            }
             self.notices = None;
             self.manual_path = None;
+            true
         } else {
             self.notices = Some(
                 self.prefs
@@ -496,6 +502,7 @@ impl SweeperApp {
                     )
                     .into(),
             );
+            false
         }
     }
     fn sidebar(&mut self, ui: &mut Ui<'_>) {
@@ -702,6 +709,9 @@ impl App for SweeperApp {
             ui.request_attention(Attention::Informational);
         }
         self.picker_results(ui);
+        if std::mem::take(&mut self.startup_scan_pending) && self.worker.is_none() {
+            self.start_scan(ui);
+        }
         let pal = self.palette();
         let lang = self.prefs.lang;
 
@@ -887,8 +897,16 @@ fn local_date_time(time: std::time::SystemTime) -> String {
 
 pub fn run_gui() -> Result<(), cpui::Error> {
     let prefs = UserPrefs::load();
+    let lang = prefs.lang;
+    let root = prefs.resolved_workspace();
     let mut app = SweeperApp {
         prefs,
+        root,
+        options: ScanOptions {
+            include_ai: true,
+            include_global: true,
+        },
+        startup_scan_pending: true,
         ..Default::default()
     };
     match History::load() {
@@ -896,7 +914,7 @@ pub fn run_gui() -> Result<(), cpui::Error> {
             app.history = history;
         }
         Err(e) => {
-            app.history_warning = Some(if prefs.lang.is_en() {
+            app.history_warning = Some(if lang.is_en() {
                 format!("History is temporarily unavailable ({e}).")
             } else {
                 format!("历史记录暂时无法读取（{e}）。")

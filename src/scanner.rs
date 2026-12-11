@@ -71,6 +71,7 @@ impl ScanProgress {
 enum Source {
     Project(usize),
     Ai(AiToolKind, &'static str),
+    AiTmpDir(AiToolKind, &'static str),
     AiTask(AiToolKind, &'static str),
     Global(&'static str, &'static str, bool),
 }
@@ -91,16 +92,25 @@ pub fn scan_all(
     options: ScanOptions,
     progress: Arc<ScanProgress>,
 ) -> Result<ScanSnapshot, String> {
+    scan_all_optional(Some(root), options, progress)
+}
+
+pub fn scan_all_optional(
+    root: Option<&Path>,
+    options: ScanOptions,
+    progress: Arc<ScanProgress>,
+) -> Result<ScanSnapshot, String> {
     let mut combined = ScanSnapshot::default();
     for category in ScanCategory::ALL {
-        if (category == ScanCategory::Ai && !options.include_ai)
+        if (category == ScanCategory::Projects && root.is_none())
+            || (category == ScanCategory::Ai && !options.include_ai)
             || (category == ScanCategory::Global && !options.include_global)
         {
             continue;
         }
         let fresh = scan_category(
             category,
-            (category == ScanCategory::Projects).then_some(root),
+            (category == ScanCategory::Projects).then_some(root).flatten(),
             Arc::clone(&progress),
         )?;
         combined.replace_category(category, fresh);
@@ -196,7 +206,7 @@ fn scan_one(
                 }
                 !progress.cancelled()
             };
-            let result = if matches!(c.source, Source::AiTask(_, _)) {
+            let result = if matches!(c.source, Source::AiTask(_, _) | Source::AiTmpDir(_, _)) {
                 PathStamp::inspect_backup(&c.path, &on_files)
             } else {
                 PathStamp::inspect(&c.path, &on_files)
@@ -251,7 +261,7 @@ fn scan_one(
                     stamp,
                 });
             }
-            Source::Ai(tool, category) => {
+            Source::Ai(tool, category) | Source::AiTmpDir(tool, category) => {
                 let days_since_modified = days_since(modified);
                 if days_since_modified >= 1 {
                     snap.ai_temps.push(AiTempEntry {
@@ -267,6 +277,7 @@ fn scan_one(
                         size_bytes,
                         file_count,
                         days_since_modified,
+                        needs_manual_review: false,
                         stamp,
                     });
                 }
@@ -282,6 +293,7 @@ fn scan_one(
                     size_bytes,
                     file_count,
                     days_since_modified,
+                    needs_manual_review: true,
                     stamp,
                 });
             }

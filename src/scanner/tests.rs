@@ -638,4 +638,156 @@ fn gemini_app_tasks_are_discovered_per_task_including_backed_up_repos() {
     let cancel = AtomicBool::new(false);
     let contents = crate::cleaner::read_contents(&t1.path, &t1.path, true, &cancel).unwrap();
     assert!(matches!(contents, crate::cleaner::Contents::Folder(entries) if !entries.is_empty()));
+    assert!(t1.needs_manual_review);
+}
+
+#[test]
+fn codex_project_temp_dirs_in_tmp_are_discovered_and_guarded() {
+    let f = Fixture::new();
+    // Pattern A: mktemp random suffix containing a git worktree / Cargo project (cold).
+    f.file("forgeai-plan-check.NfQHTM4z/.git/HEAD", true);
+    f.file("forgeai-plan-check.NfQHTM4z/Cargo.toml", true);
+    // Pattern B: hyphenated <project>-<task> with build output (cold).
+    f.file("sweeper-size-release/target/release/sweeper", true);
+    // Pattern A with fresh mtime (< 1 day) must wait for dormancy.
+    f.file("active-app-check.Ab12Cd/Cargo.toml", false);
+    // Locked directory must be excluded.
+    f.file("locked-app-check.Xy89Za/.lock", true);
+    f.file("locked-app-check.Xy89Za/Cargo.toml", true);
+    // System/tool prefixes must never be matched.
+    f.file("com.apple.launch-1234/Cargo.toml", true);
+    f.file("rust-analyzer-Ab12Cd/Cargo.toml", true);
+    f.file("sweeper-fixture-9999/Cargo.toml", true);
+    // Make sure directory mtimes themselves are cold for the cold fixtures.
+    let old = SystemTime::now() - Duration::from_secs(86_400 * 3);
+    for dir in [
+        "forgeai-plan-check.NfQHTM4z/.git",
+        "forgeai-plan-check.NfQHTM4z",
+        "sweeper-size-release/target/release",
+        "sweeper-size-release/target",
+        "sweeper-size-release",
+        "locked-app-check.Xy89Za",
+        "com.apple.launch-1234",
+        "rust-analyzer-Ab12Cd",
+        "sweeper-fixture-9999",
+    ] {
+        File::open(f.0.join(dir))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    let snap = scan_one(ScanCategory::Ai, None, Arc::default(), |_, progress, _| {
+        agents::system_temps(&f.0, &[AiToolKind::Codex], progress)
+    })
+    .unwrap();
+
+    let paths: HashSet<_> = snap.ai_temps.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(
+        paths,
+        HashSet::from([
+            f.0.join("forgeai-plan-check.NfQHTM4z"),
+            f.0.join("sweeper-size-release"),
+        ])
+    );
+    for entry in &snap.ai_temps {
+        assert_eq!(entry.tool, AiToolKind::Codex);
+        assert_eq!(entry.category, "Codex 临时项目目录 (/tmp)");
+        assert!(!entry.needs_manual_review);
+        assert!(entry.stamp.allows_vcs());
+    }
+    assert_eq!(
+        english_agent_reason("Codex 临时项目目录 (/tmp)"),
+        "Codex temporary project dir (/tmp)"
+    );
+}
+
+#[test]
+fn safe_default_paths_and_manual_review_stats_split_risk_tiers() {
+    let f = Fixture::new();
+    let idle_artifact = f.file("idle_proj/target/out.bin", true);
+    let active_artifact = f.file("active_proj/target/out.bin", false);
+    let safe_ai = f.file("safe_ai/output.log", true);
+    let review_ai = f.file("review_ai/backup.txt", false);
+    let safe_global = f.file("safe_global/cache.bin", true);
+
+    let stamp = |p: &Path| PathStamp::inspect(p, &|_, _| true).unwrap().0;
+
+    let mut snap = ScanSnapshot::default();
+    snap.projects = vec![
+        ProjectReport {
+            name: "idle_proj".into(),
+            root_path: f.0.join("idle_proj"),
+            lang: crate::model::ProjectLang::Rust,
+            artifacts: vec![ArtifactEntry {
+                path: idle_artifact.clone(),
+                relative_label: "target".into(),
+                size_bytes: 100,
+                file_count: 1,
+                stamp: stamp(&idle_artifact),
+            }],
+            total_bytes: 100,
+            total_files: 1,
+            last_modified: Some(SystemTime::now() - Duration::from_secs(86_400 * 20)),
+            days_since_modified: 20,
+        },
+        ProjectReport {
+            name: "active_proj".into(),
+            root_path: f.0.join("active_proj"),
+            lang: crate::model::ProjectLang::Rust,
+            artifacts: vec![ArtifactEntry {
+                path: active_artifact.clone(),
+                relative_label: "target".into(),
+                size_bytes: 200,
+                file_count: 1,
+                stamp: stamp(&active_artifact),
+            }],
+            total_bytes: 200,
+            total_files: 1,
+            last_modified: Some(SystemTime::now()),
+            days_since_modified: 0,
+        },
+    ];
+    snap.ai_temps = vec![
+        AiTempEntry {
+            tool: AiToolKind::Codex,
+            category: "Codex 临时项目目录 (/tmp)".into(),
+            name: "safe_ai".into(),
+            path: safe_ai.clone(),
+            is_dir: false,
+            size_bytes: 300,
+            file_count: 1,
+            days_since_modified: 2,
+            needs_manual_review: false,
+            stamp: stamp(&safe_ai),
+        },
+        AiTempEntry {
+            tool: AiToolKind::Gemini,
+            category: "Gemini 任务文件备份".into(),
+            name: "review_ai".into(),
+            path: review_ai.clone(),
+            is_dir: false,
+            size_bytes: 400,
+            file_count: 1,
+            days_since_modified: 0,
+            needs_manual_review: true,
+            stamp: stamp(&review_ai),
+        },
+    ];
+    let cleanable_rule = global::RULES.iter().find(|r| !r.inspect_only).unwrap();
+    snap.global_caches = vec![GlobalCacheEntry {
+        name: cleanable_rule.name.into(),
+        ecosystem: cleanable_rule.ecosystem.into(),
+        path: safe_global.clone(),
+        size_bytes: 500,
+        file_count: 1,
+        custom_location: false,
+        stamp: stamp(&safe_global),
+    }];
+
+    let safe = snap.safe_default_paths();
+    assert_eq!(safe, HashSet::from([idle_artifact, safe_ai, safe_global]));
+    assert_eq!(snap.manual_review_stats(ScanCategory::Projects), (1, 200));
+    assert_eq!(snap.manual_review_stats(ScanCategory::Ai), (1, 400));
+    assert_eq!(snap.manual_review_stats(ScanCategory::Global), (0, 0));
 }
