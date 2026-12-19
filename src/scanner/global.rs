@@ -17,6 +17,7 @@ pub struct Rule {
     pub tool: &'static str,
     pub ecosystem: &'static str,
     pub purpose: [&'static str; 2],
+    pub safe_command: Option<&'static str>,
     pub split: bool,
     pub inspect_only: bool,
     root: Root,

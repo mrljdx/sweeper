@@ -246,35 +246,35 @@ impl SweeperApp {
                                 });
                         });
 
-                        // Balanced 2-column grid on standard/wide desktop windows; stacked on compact windows
+                        // Aligned 2x2 grid on standard/wide desktop windows; stacked on compact windows
                         if two_col {
-                            ui.row().w_fill().items_start().gap(18).children(|ui| {
-                                ui.column().w_fill().gap(18).children(|ui| {
-                                    self.prefs_appearance_group(ui, pal, lang);
-                                    self.prefs_general_group(ui, pal, lang);
-                                });
-                                ui.column().w_fill().gap(18).children(|ui| {
-                                    self.prefs_scan_group(
-                                        ui,
-                                        pal,
-                                        lang,
-                                        workspace_path.as_deref(),
-                                        &workspace_text,
-                                        busy,
-                                    );
-                                    self.prefs_data_safety_group(
-                                        ui,
-                                        pal,
-                                        lang,
-                                        history_path.as_deref(),
-                                        &history_dir,
-                                        &config_file,
-                                    );
-                                });
+                            ui.row().w_fill().items_stretch().gap(18).children(|ui| {
+                                self.prefs_appearance_group(ui, pal, lang, true);
+                                self.prefs_scan_group(
+                                    ui,
+                                    pal,
+                                    lang,
+                                    workspace_path.as_deref(),
+                                    &workspace_text,
+                                    busy,
+                                    true,
+                                );
+                            });
+                            ui.row().w_fill().items_stretch().gap(18).children(|ui| {
+                                self.prefs_general_group(ui, pal, lang, true);
+                                self.prefs_data_safety_group(
+                                    ui,
+                                    pal,
+                                    lang,
+                                    history_path.as_deref(),
+                                    &history_dir,
+                                    &config_file,
+                                    true,
+                                );
                             });
                         } else {
-                            self.prefs_appearance_group(ui, pal, lang);
-                            self.prefs_general_group(ui, pal, lang);
+                            self.prefs_appearance_group(ui, pal, lang, false);
+                            self.prefs_general_group(ui, pal, lang, false);
                             self.prefs_scan_group(
                                 ui,
                                 pal,
@@ -282,6 +282,7 @@ impl SweeperApp {
                                 workspace_path.as_deref(),
                                 &workspace_text,
                                 busy,
+                                false,
                             );
                             self.prefs_data_safety_group(
                                 ui,
@@ -290,6 +291,7 @@ impl SweeperApp {
                                 history_path.as_deref(),
                                 &history_dir,
                                 &config_file,
+                                false,
                             );
                         }
                     });
@@ -307,21 +309,26 @@ impl SweeperApp {
         }
     }
 
-    fn prefs_appearance_group(&mut self, ui: &mut Ui<'_>, pal: Palette, lang: Lang) {
-        settings_group(ui, pal, lang.t("外观", "Appearance"), |ui| {
-            ui.row().w_fill().p(12).gap(12).children(|ui| {
-                for (mode, label) in [
-                    (ThemeMode::Light, lang.t("浅色", "Light")),
-                    (ThemeMode::Dark, lang.t("深色", "Dark")),
-                ] {
-                    theme_card(ui, &mut self.prefs.theme_mode, mode, label, pal);
-                }
-            });
+    fn prefs_appearance_group(&mut self, ui: &mut Ui<'_>, pal: Palette, lang: Lang, stretch: bool) {
+        settings_group(ui, pal, lang.t("外观", "Appearance"), stretch, |ui| {
+            ui.row()
+                .w_fill()
+                .when(stretch, |r| r.h_fill().items_center())
+                .p(14)
+                .gap(12)
+                .children(|ui| {
+                    for (mode, label) in [
+                        (ThemeMode::Light, lang.t("浅色", "Light")),
+                        (ThemeMode::Dark, lang.t("深色", "Dark")),
+                    ] {
+                        theme_card(ui, &mut self.prefs.theme_mode, mode, label, pal, stretch);
+                    }
+                });
         });
     }
 
-    fn prefs_general_group(&mut self, ui: &mut Ui<'_>, pal: Palette, lang: Lang) {
-        settings_group(ui, pal, lang.t("通用", "General"), |ui| {
+    fn prefs_general_group(&mut self, ui: &mut Ui<'_>, pal: Palette, lang: Lang, stretch: bool) {
+        settings_group(ui, pal, lang.t("通用", "General"), stretch, |ui| {
             let language = lang.t("界面语言", "Interface language");
             setting_row(
                 ui,
@@ -379,6 +386,7 @@ impl SweeperApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefs_scan_group(
         &mut self,
         ui: &mut Ui<'_>,
@@ -387,8 +395,9 @@ impl SweeperApp {
         workspace_path: Option<&Path>,
         workspace_text: &str,
         busy: bool,
+        stretch: bool,
     ) {
-        settings_group(ui, pal, lang.t("工作区与扫描范围", "Workspace & Scan Scope"), |ui| {
+        settings_group(ui, pal, lang.t("工作区与扫描范围", "Workspace & Scan Scope"), stretch, |ui| {
             let ws_title = lang.t("默认项目工作区", "Default project workspace");
             setting_row(
                 ui,
@@ -451,7 +460,7 @@ impl SweeperApp {
                 },
             );
             ui.separator();
-            let ai_title = lang.t("包含 AI 工具缓存", "Include AI tool caches");
+            let ai_title = lang.t("包含 AI 缓存", "Include AI caches");
             setting_row(
                 ui,
                 pal,
@@ -471,6 +480,7 @@ impl SweeperApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefs_data_safety_group(
         &self,
         ui: &mut Ui<'_>,
@@ -479,8 +489,9 @@ impl SweeperApp {
         history_path: Option<&Path>,
         history_dir: &str,
         config_file: &str,
+        stretch: bool,
     ) {
-        settings_group(ui, pal, lang.t("本地数据与安全", "Local Data & Safety"), |ui| {
+        settings_group(ui, pal, lang.t("本地数据与安全", "Local Data & Safety"), stretch, |ui| {
             setting_row(
                 ui,
                 pal,
@@ -574,22 +585,28 @@ fn settings_group(
     ui: &mut Ui<'_>,
     pal: Palette,
     title: &str,
+    stretch: bool,
     body: impl FnOnce(&mut Ui<'_>),
 ) {
-    ui.column().w_fill().gap(8).children(|ui| {
-        ui.row().px(4).children(|ui| {
-            ui.text(title)
-                .text_size(12.5)
-                .font_semibold()
-                .text_color(pal.muted);
+    ui.column()
+        .w_fill()
+        .when(stretch, |c| c.h_fill())
+        .gap(8)
+        .children(|ui| {
+            ui.row().px(4).children(|ui| {
+                ui.text(title)
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(pal.muted);
+            });
+            ui.column()
+                .w_fill()
+                .when(stretch, |c| c.h_fill())
+                .bg(pal.surface)
+                .rounded(12)
+                .border(1, pal.line)
+                .children(body);
         });
-        ui.column()
-            .w_fill()
-            .bg(pal.surface)
-            .rounded(12)
-            .border(1, pal.line)
-            .children(body);
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,9 +622,9 @@ fn setting_row(
 ) {
     ui.row()
         .w_fill()
-        .min_h(56)
+        .h(62)
         .px(15)
-        .py(10)
+        .py(8)
         .gap(12)
         .items_center()
         .children(|ui| {
@@ -635,6 +652,7 @@ fn theme_card(
     mode: ThemeMode,
     label: &str,
     pal: Palette,
+    stretch: bool,
 ) {
     let active = *current == mode;
     let border = if active { pal.accent } else { pal.line };
@@ -650,7 +668,7 @@ fn theme_card(
         .focus_within(|s| s.ring(2, pal.accent))
         .children_with_response(|ui| {
             let preview = ui
-                .canvas(Sizing::FILL, 82)
+                .canvas(Sizing::FILL, if stretch { 104 } else { 84 })
                 .rounded(6)
                 .paint(|p| theme_preview(p, Palette::for_mode(mode.is_dark())));
             let radio = ui
@@ -760,7 +778,7 @@ mod tests {
             "Auto-scan on launch",
             "Change…",
             "Include dev caches",
-            "Include AI tool caches",
+            "Include AI caches",
         ] {
             let (_, node) = nodes
                 .iter()
@@ -789,6 +807,22 @@ mod tests {
         assert!(
             dev_cache_bounds.x0 > dark_bounds.x1,
             "expected two-column layout at 1280px: left={dark_bounds:?}, right={dev_cache_bounds:?}"
+        );
+
+        // Verify row 2 cards (General vs Local Data & Safety) are horizontally aligned
+        let lang_bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Interface language"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Interface language bounds");
+        let copy_history_bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Copy history path"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Copy history path bounds");
+        assert!(
+            (lang_bounds.y0 - copy_history_bounds.y0).abs() < 8.0,
+            "expected Row 2 cards to align vertically: left={lang_bounds:?}, right={copy_history_bounds:?}"
         );
 
         // Click the Dark theme radio and verify state updates

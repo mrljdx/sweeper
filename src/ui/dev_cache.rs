@@ -1,5 +1,5 @@
 use super::i18n::Lang;
-use super::visual::{Palette, empty};
+use super::visual::{Palette, empty, tile};
 use crate::model::{GlobalCacheEntry, ScanSnapshot, format_bytes};
 use crate::scanner::global::{CacheLanguage, DetectedTool, Rule, rule_for};
 use cpui::{Color, CursorIcon, IconName as Icon, Ui};
@@ -40,8 +40,18 @@ impl Entry<'_> {
             .map(|r| title(r, lang))
             .unwrap_or(&self.cache.name)
     }
+
     fn tool(&self) -> &str {
         self.rule.map(|r| r.tool).unwrap_or(&self.cache.ecosystem)
+    }
+
+    fn group_key(&self) -> String {
+        format!(
+            "{}::{}::{}",
+            self.tool(),
+            self.cache.name,
+            if self.cache.inspect_only() { "ro" } else { "rw" }
+        )
     }
 }
 
@@ -52,6 +62,17 @@ struct Group<'a> {
     bytes: u64,
     inspect_bytes: u64,
     files: u64,
+}
+
+struct RuleGroup<'a> {
+    key: String,
+    title: String,
+    purpose: String,
+    safe_command: Option<&'static str>,
+    read_only: bool,
+    bytes: u64,
+    files: u64,
+    entries: Vec<&'a Entry<'a>>,
 }
 
 fn groups(snapshot: &ScanSnapshot) -> Vec<(Family, Group<'_>)> {
@@ -83,6 +104,8 @@ pub(super) struct Browser {
     tool: String,
     query: String,
     sort_by_name: bool,
+    expanded: HashSet<String>,
+    initialized: bool,
 }
 
 type Inspection = (String, PathBuf, String);
@@ -93,6 +116,8 @@ impl Browser {
         self.tool.clear();
         self.query.clear();
         self.sort_by_name = false;
+        self.expanded.clear();
+        self.initialized = false;
     }
 
     pub(super) fn show(
@@ -164,7 +189,7 @@ impl Browser {
             .map(|(key, _)| (*key, key.label(lang)))
             .collect();
         let mut back = false;
-        let narrow = ui.available_width() < 620.;
+        let narrow = ui.available_width() < 640.;
         ui.row().w_fill().items_center().gap(6).children(|ui| {
             back = ui
                 .button(lang.t("占用总览", "Storage Overview"))
@@ -174,7 +199,7 @@ impl Browser {
                 .clicked();
             ui.icon(Icon::ChevronRight).size(12).text_color(pal.muted);
             ui.select(&mut current, &options)
-                .w(if narrow { 150 } else { 180 })
+                .w(if narrow { 150 } else { 190 })
                 .aria_label(lang.t("切换语言或生态", "Switch Language or Ecosystem"));
             ui.spacer();
             ui.text(format_bytes(group.bytes))
@@ -224,8 +249,9 @@ impl Browser {
                 .aria_label(lang.t("目录排序", "Folder Order"))
                 .changed();
         });
+
         let needle = self.query.trim().to_lowercase();
-        let mut matches: Vec<_> = group
+        let mut matches: Vec<&Entry<'_>> = group
             .entries
             .iter()
             .filter(|e| {
@@ -249,6 +275,74 @@ impl Browser {
             }
             .then_with(|| a.path.cmp(&b.path))
         });
+
+        // Group entries by (Tool, Cache Rule, ReadOnly) into collapsible tree sections
+        let mut by_rule: BTreeMap<String, RuleGroup<'_>> = BTreeMap::new();
+        for entry in &matches {
+            let key = entry.group_key();
+            let rg = by_rule.entry(key.clone()).or_insert_with(|| {
+                let reason = if entry.cache.custom_location {
+                    lang.t(
+                        "自定义环境变量位置，受保护仅查看。",
+                        "Custom environment override; protected inspect-only.",
+                    )
+                    .to_owned()
+                } else if let Some(r) = entry.rule {
+                    purpose(r, lang).to_owned()
+                } else {
+                    entry.source(lang).to_owned()
+                };
+                RuleGroup {
+                    key,
+                    title: entry.source(lang).to_owned(),
+                    purpose: reason,
+                    safe_command: entry.rule.and_then(|r| r.safe_command),
+                    read_only: entry.cache.inspect_only(),
+                    bytes: 0,
+                    files: 0,
+                    entries: Vec::new(),
+                }
+            });
+            rg.bytes = rg.bytes.saturating_add(entry.cache.size_bytes);
+            rg.files = rg.files.saturating_add(entry.cache.file_count);
+            rg.entries.push(entry);
+        }
+        let mut rule_groups: Vec<RuleGroup<'_>> = by_rule.into_values().collect();
+        rule_groups.sort_by(|a, b| {
+            a.read_only
+                .cmp(&b.read_only)
+                .then_with(|| b.bytes.cmp(&a.bytes))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        if !self.initialized {
+            if rule_groups.len() <= 3 {
+                for rg in &rule_groups {
+                    self.expanded.insert(rg.key.clone());
+                }
+            } else if let Some(first) = rule_groups.first() {
+                self.expanded.insert(first.key.clone());
+            }
+            self.initialized = true;
+        }
+        if changed && !needle.is_empty() {
+            for rg in &rule_groups {
+                self.expanded.insert(rg.key.clone());
+            }
+        }
+
+        let shown_bytes = matches.iter().map(|e| e.cache.size_bytes).sum::<u64>();
+        let inspect_bytes = matches
+            .iter()
+            .filter(|e| e.cache.inspect_only())
+            .map(|e| e.cache.size_bytes)
+            .sum::<u64>();
+        let selectable_paths: Vec<PathBuf> = matches
+            .iter()
+            .filter(|e| !e.cache.inspect_only())
+            .map(|e| e.cache.path.clone())
+            .collect();
+
         let mut inspect = None;
         ui.column()
             .fill()
@@ -258,46 +352,84 @@ impl Browser {
             .overflow_hidden()
             .children(|ui| {
                 ui.row()
-                    .h(36)
+                    .h(40)
                     .w_fill()
                     .items_center()
-                    .px(12)
+                    .px(14)
                     .gap(8)
                     .children(|ui| {
                         ui.text(if lang.is_en() {
-                            format!("{} cache items", matches.len())
+                            format!(
+                                "{} groups · {} items",
+                                rule_groups.len(),
+                                matches.len()
+                            )
                         } else {
-                            format!("{} 个缓存项", matches.len())
+                            format!("{} 类缓存 · {} 项", rule_groups.len(), matches.len())
                         })
-                        .text_size(12)
-                        .font_medium()
-                        .text_color(pal.muted);
-                        ui.spacer();
-                        let shown = matches.iter().map(|e| e.cache.size_bytes).sum::<u64>();
-                        let inspect_bytes = matches
-                            .iter()
-                            .filter(|e| e.cache.inspect_only())
-                            .map(|e| e.cache.size_bytes)
-                            .sum::<u64>();
-                        ui.text(format!(
-                            "{} {}",
-                            lang.t("可选清理", "Selectable"),
-                            format_bytes(shown.saturating_sub(inspect_bytes))
-                        ))
-                        .text_size(12)
-                        .text_color(pal.accent);
-                        if inspect_bytes > 0 || matches.iter().any(|e| e.cache.inspect_only()) {
+                        .text_size(12.5)
+                        .font_semibold()
+                        .text_color(pal.ink);
+                        if shown_bytes > inspect_bytes {
                             ui.text(format!(
                                 "{} {}",
-                                lang.t("仅查看", "Inspect only"),
+                                lang.t("可选清理", "Cleanable"),
+                                format_bytes(shown_bytes.saturating_sub(inspect_bytes))
+                            ))
+                            .text_size(12)
+                            .text_color(pal.accent);
+                        }
+                        if inspect_bytes > 0 {
+                            ui.text(format!(
+                                "{} {}",
+                                lang.t("受保护仅查看", "Protected"),
                                 format_bytes(inspect_bytes)
                             ))
                             .text_size(12)
-                            .text_color(pal.muted);
+                            .text_color(pal.ochre);
                         }
+                        ui.spacer();
+                        let more = ui
+                            .button(lang.t("批量操作", "Actions"))
+                            .small()
+                            .ghost()
+                            .icon_end(Icon::ChevronDown)
+                            .disabled(rule_groups.is_empty())
+                            .response();
+                        ui.dropdown_menu(&more).children(|ui| {
+                            if ui
+                                .menu_item(lang.t("展开全部缓存组", "Expand All Groups"))
+                                .clicked()
+                            {
+                                for rg in &rule_groups {
+                                    self.expanded.insert(rg.key.clone());
+                                }
+                            }
+                            if ui
+                                .menu_item(lang.t("折叠全部缓存组", "Collapse All"))
+                                .clicked()
+                            {
+                                self.expanded.clear();
+                            }
+                            if !selectable_paths.is_empty() {
+                                ui.menu_separator();
+                                let all_selected =
+                                    selectable_paths.iter().all(|p| checked.contains(p));
+                                if ui
+                                    .menu_item(lang.t(
+                                        "勾选当前全部可清理项",
+                                        "Select All Cleanable Items",
+                                    ))
+                                    .disabled(all_selected)
+                                    .clicked()
+                                {
+                                    checked.extend(selectable_paths.iter().cloned());
+                                }
+                            }
+                        });
                     });
                 ui.separator();
-                if matches.is_empty() {
+                if rule_groups.is_empty() {
                     ui.column().fill().center().gap(8).children(|ui| {
                         ui.text(lang.t("没有匹配的缓存项", "No Matching Caches"))
                             .text_color(pal.muted);
@@ -313,14 +445,34 @@ impl Browser {
                     });
                     return;
                 }
+
+                // Flatten tree into (group_idx, Option<child_idx>) rows for virtualized list
+                let mut rows: Vec<(usize, Option<usize>)> = Vec::new();
+                for (gi, rg) in rule_groups.iter().enumerate() {
+                    rows.push((gi, None));
+                    if self.expanded.contains(&rg.key) {
+                        for ci in 0..rg.entries.len() {
+                            rows.push((gi, Some(ci)));
+                        }
+                    }
+                }
+
                 ui.key((*family, self.tool.as_str()), |ui| {
-                    let list = ui.list(matches.len()).fill().row_height(72).show(|ui, i| {
-                        let entry = matches[i];
-                        ui.key(&entry.cache.path, |ui| {
-                            if let Some(detail) = entry_row(ui, pal, lang, entry, checked) {
-                                inspect = Some(detail);
-                            }
-                        });
+                    let list = ui.list(rows.len()).fill().row_height(72).show(|ui, row| {
+                        let (gi, child) = rows[row];
+                        let rg = &rule_groups[gi];
+                        if let Some(ci) = child {
+                            let entry = rg.entries[ci];
+                            ui.key(&entry.cache.path, |ui| {
+                                if let Some(detail) = entry_row(ui, pal, lang, entry, checked) {
+                                    inspect = Some(detail);
+                                }
+                            });
+                        } else {
+                            ui.key(&rg.key, |ui| {
+                                rule_group_row(ui, pal, lang, rg, &mut self.expanded, checked);
+                            });
+                        }
                     });
                     if changed {
                         ui.scroll_to_row(&list, 0);
@@ -329,6 +481,178 @@ impl Browser {
             });
         inspect
     }
+}
+
+fn rule_group_row(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
+    rg: &RuleGroup<'_>,
+    expanded: &mut HashSet<String>,
+    checked: &mut HashSet<PathBuf>,
+) {
+    let open = expanded.contains(&rg.key);
+    let total = rg.entries.len();
+    let selected = if rg.read_only {
+        0
+    } else {
+        rg.entries
+            .iter()
+            .filter(|e| checked.contains(&e.cache.path))
+            .count()
+    };
+    let mut all = !rg.read_only && total > 0 && selected == total;
+    let mut used_control = false;
+
+    ui.column().fill().children(|ui| {
+        let (_, row) = ui
+            .row()
+            .h(71)
+            .w_fill()
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg(if selected > 0 {
+                pal.accent_tint
+            } else {
+                pal.paper.mix(pal.surface, 0.5)
+            })
+            .children_with_response(|ui| {
+                if rg.read_only {
+                    tile(ui, Icon::ShieldCheck, pal.ochre, pal.ochre_tint, 24);
+                } else if ui
+                    .checkbox(&mut all, "")
+                    .indeterminate(selected > 0 && selected < total)
+                    .aria_label(&rg.title)
+                    .changed()
+                {
+                    used_control = true;
+                    for e in &rg.entries {
+                        if all {
+                            checked.insert(e.cache.path.clone());
+                        } else {
+                            checked.remove(&e.cache.path);
+                        }
+                    }
+                }
+
+                let toggle_label = if open {
+                    lang.t("折叠缓存组", "Collapse group")
+                } else {
+                    lang.t("展开缓存组", "Expand group")
+                };
+                if ui
+                    .button(toggle_label)
+                    .small()
+                    .ghost()
+                    .icon(if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    })
+                    .icon_only()
+                    .aria_label(toggle_label)
+                    .clicked()
+                {
+                    used_control = true;
+                    if !expanded.remove(&rg.key) {
+                        expanded.insert(rg.key.clone());
+                    }
+                }
+
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text(&rg.title)
+                            .font_semibold()
+                            .text_size(13.5)
+                            .text_color(pal.ink)
+                            .truncate();
+                        ui.text(format!("· {}", lang.count_items(total)))
+                            .text_size(12)
+                            .text_color(pal.muted);
+                        if rg.read_only {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded(999)
+                                .bg(pal.ochre_tint)
+                                .children(|ui| {
+                                    ui.text(lang.t("受保护 · 仅查看", "Protected · Inspect only"))
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(pal.ochre);
+                                });
+                        } else {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded(999)
+                                .bg(pal.accent_tint)
+                                .children(|ui| {
+                                    ui.text(lang.t("可安全清理", "Safe to clean"))
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(pal.accent);
+                                });
+                        }
+                    });
+                    ui.text(&rg.purpose)
+                        .text_size(11.5)
+                        .text_color(pal.muted)
+                        .w_fill()
+                        .truncate()
+                        .tooltip(&rg.purpose);
+                });
+
+                if let Some(cmd) = rg.safe_command {
+                    ui.row()
+                        .px(8)
+                        .py(4)
+                        .gap(6)
+                        .items_center()
+                        .rounded(7)
+                        .bg(pal.surface)
+                        .border(1, pal.line)
+                        .children(|ui| {
+                            ui.text(cmd)
+                                .mono()
+                                .text_size(11.5)
+                                .text_color(pal.ink);
+                            let copy_label = lang.t("复制官方清理命令", "Copy cleanup command");
+                            if ui
+                                .button(copy_label)
+                                .small()
+                                .ghost()
+                                .icon(Icon::Copy)
+                                .icon_only()
+                                .tooltip(format!("{copy_label}: {cmd}"))
+                                .aria_label(copy_label)
+                                .clicked()
+                            {
+                                used_control = true;
+                                ui.copy_text(cmd);
+                            }
+                        });
+                }
+
+                ui.column().w(92).items_end().gap(2).children(|ui| {
+                    ui.text(format_bytes(rg.bytes))
+                        .mono()
+                        .font_semibold()
+                        .text_color(pal.ink);
+                    ui.text(lang.count_files(rg.files))
+                        .text_size(11.5)
+                        .text_color(pal.muted);
+                });
+            });
+        if row.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if row.clicked() && !used_control && !expanded.remove(&rg.key) {
+            expanded.insert(rg.key.clone());
+        }
+        ui.separator();
+    });
 }
 
 fn hue(index: usize, pal: Palette) -> Color {
@@ -402,17 +726,18 @@ fn overview(
                             .text_color(pal.ink);
                     });
             });
-            ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.row().w_fill().gap(14).items_center().children(|ui| {
                 ui.text(format!(
                     "{} {}",
-                    lang.t("可选清理", "Selectable"),
+                    lang.t("可选清理", "Cleanable"),
                     format_bytes(total_bytes.saturating_sub(inspect_bytes))
                 ))
                 .text_size(12)
+                .font_medium()
                 .text_color(pal.accent);
                 ui.text(format!(
                     "{} {}",
-                    lang.t("仅查看", "Inspect only"),
+                    lang.t("受保护仅查看（硬链接/本地仓库等）", "Protected inspect-only (shared stores / local repos)"),
                     format_bytes(inspect_bytes)
                 ))
                 .text_size(12)
@@ -458,36 +783,69 @@ fn overview(
                         .font_semibold()
                         .text_size(13)
                         .text_color(pal.ink);
-                    ui.text(lang.t("按占用从大到小", "Largest first"))
+                    ui.text(lang.t("点击展开目录树与安全清理指引", "Click to expand tree & cleanup options"))
                         .text_size(12)
                         .text_color(pal.muted);
                 });
             ui.separator();
-            ui.list(groups.len()).row_height(67).fill().show(|ui, i| {
+            ui.list(groups.len()).row_height(68).fill().show(|ui, i| {
                 let (family, g) = &groups[i];
                 let label = family.label(lang);
                 let action = format!("{} · {label}", lang.t("查看缓存", "Browse Caches"));
+                let cleanable = g.bytes.saturating_sub(g.inspect_bytes);
                 ui.key(*family, |ui| {
                     ui.column().fill().children(|ui| {
                         let (_, row) = ui
                             .row()
                             .w_fill()
-                            .h(66)
+                            .h(67)
                             .items_center()
                             .px(14)
                             .gap(10)
+                            .hover(|s| s.bg(pal.paper))
                             .children_with_response(|ui| {
                                 ui.column()
-                                    .size(5, 25)
+                                    .size(5, 26)
                                     .rounded(3)
                                     .bg(hue(i, pal))
                                     .children(|_| {});
                                 ui.column().w_fill().gap(3).children(|ui| {
-                                    ui.text(label)
-                                        .w_fill()
-                                        .truncate()
-                                        .text_color(pal.ink)
-                                        .font_semibold();
+                                    ui.row().items_center().gap(8).children(|ui| {
+                                        ui.text(label)
+                                            .truncate()
+                                            .text_color(pal.ink)
+                                            .font_semibold();
+                                        if cleanable > 0 {
+                                            ui.row()
+                                                .px(6)
+                                                .py(1)
+                                                .rounded(999)
+                                                .bg(pal.accent_tint)
+                                                .children(|ui| {
+                                                    ui.text(format!(
+                                                        "{} {}",
+                                                        lang.t("可清理", "Cleanable"),
+                                                        format_bytes(cleanable)
+                                                    ))
+                                                    .text_size(11)
+                                                    .font_medium()
+                                                    .text_color(pal.accent);
+                                                });
+                                        }
+                                        if g.inspect_bytes > 0 {
+                                            ui.row()
+                                                .px(6)
+                                                .py(1)
+                                                .rounded(999)
+                                                .bg(pal.ochre_tint)
+                                                .children(|ui| {
+                                                    ui.text(lang.t("受保护", "Protected"))
+                                                        .text_size(11)
+                                                        .font_medium()
+                                                        .text_color(pal.ochre);
+                                                });
+                                        }
+                                    });
                                     let tools =
                                         g.tools.iter().copied().collect::<Vec<_>>().join(" · ");
                                     let subtitle = if width < 660. {
@@ -606,43 +964,34 @@ fn entry_row(
     let mut on = !read_only && checked.contains(path);
     let mut check_changed = false;
     let mut details = false;
+    let mut used_control = false;
     ui.column().fill().children(|ui| {
         let (_, row) = ui
             .row()
             .h(71)
             .w_fill()
-            .px(12)
+            .pl(42)
+            .pr(12)
             .gap(8)
             .items_center()
             .bg(if on { pal.accent_tint } else { pal.surface })
             .children_with_response(|ui| {
                 if read_only {
-                    ui.icon(Icon::Eye).size(16).text_color(pal.muted);
+                    ui.icon(Icon::Eye).size(15).text_color(pal.muted);
                 } else {
                     check_changed = ui.checkbox(&mut on, "").aria_label(name.as_ref()).changed();
                 }
-                ui.column().w_fill().gap(1).children(|ui| {
+                ui.icon(Icon::Folder).size(15).text_color(pal.muted);
+                ui.column().w_fill().gap(2).children(|ui| {
                     ui.text(name.as_ref())
-                        .font_semibold()
+                        .font_medium()
                         .text_color(pal.ink)
                         .w_fill()
                         .truncate()
                         .tooltip(name.as_ref());
-                    let caption = if read_only {
-                        format!("{} · {source}", lang.t("仅查看", "Inspect only"))
-                    } else {
-                        source.to_owned()
-                    };
-                    ui.text(&caption)
-                        .text_size(11)
-                        .font_medium()
-                        .text_color(pal.ochre)
-                        .w_fill()
-                        .truncate()
-                        .tooltip(source);
                     ui.text(path.display())
                         .mono()
-                        .text_size(11)
+                        .text_size(11.5)
                         .text_color(pal.muted)
                         .w_fill()
                         .truncate()
@@ -657,10 +1006,26 @@ fn entry_row(
                         .text_size(12)
                         .text_color(pal.muted);
                 });
+                #[cfg(target_os = "macos")]
+                if ui
+                    .button(lang.t("在访达中显示", "Reveal in Finder"))
+                    .icon(Icon::FolderOpen)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip(lang.t("在访达中显示", "Reveal in Finder"))
+                    .clicked()
+                {
+                    used_control = true;
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-R")
+                        .arg(path)
+                        .spawn();
+                }
                 let action = format!("{} · {name}", lang.t("查看详情", "Inspect"));
                 details = ui
                     .button(&action)
-                    .icon(Icon::ChevronRight)
+                    .icon(Icon::Info)
                     .small()
                     .ghost()
                     .icon_only()
@@ -671,7 +1036,7 @@ fn entry_row(
         if row.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row.clicked() && !check_changed && !details {
+        if row.clicked() && !check_changed && !details && !used_control {
             if read_only {
                 details = true;
             } else {
@@ -690,13 +1055,19 @@ fn entry_row(
     });
     details.then(|| {
         let description = entry.rule.map(|r| purpose(r, lang)).unwrap_or(source);
-        let meta = format!(
+        let mut meta = format!(
             "{} · {} · {}\n{}",
             source,
             format_bytes(e.size_bytes),
             lang.count_files(e.file_count),
             description
         );
+        if let Some(cmd) = entry.rule.and_then(|r| r.safe_command) {
+            meta.push_str(&format!(
+                "\n{}: {cmd}",
+                lang.t("推荐官方清理命令", "Recommended CLI command")
+            ));
+        }
         let meta = if e.custom_location {
             format!(
                 "{} · {meta}",
@@ -706,7 +1077,7 @@ fn entry_row(
                 )
             )
         } else if read_only {
-            format!("{} · {meta}", lang.t("仅查看", "Inspect only"))
+            format!("{} · {meta}", lang.t("受保护仅查看", "Protected inspect-only"))
         } else {
             meta
         };
@@ -807,5 +1178,21 @@ mod tests {
             .collect();
         assert_eq!(rows, [(75, 75, 6, 1), (60, 0, 8, 2)]);
         assert_eq!(groups[1].1.tools.len(), 1);
+    }
+
+    #[test]
+    fn protected_tool_rules_expose_verified_safe_cli_commands() {
+        for (tool, expected_cmd) in [
+            ("uv", "uv cache prune"),
+            ("pnpm", "pnpm store prune"),
+            ("pub", "dart pub cache clean"),
+            ("NuGet", "dotnet nuget locals http-cache --clear"),
+        ] {
+            let rule = RULES
+                .iter()
+                .find(|r| r.tool == tool && r.inspect_only)
+                .unwrap_or_else(|| panic!("expected inspect_only rule for {tool}"));
+            assert_eq!(rule.safe_command, Some(expected_cmd));
+        }
     }
 }

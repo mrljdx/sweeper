@@ -43,7 +43,7 @@ impl Tab {
         match self {
             Self::Setup => lang.t("扫描中心", "Scan Center"),
             Self::Projects => lang.t("项目产物", "Projects"),
-            Self::Ai => lang.t("AI 工具缓存", "AI Caches"),
+            Self::Ai => lang.t("AI 缓存", "AI Caches"),
             Self::Global => lang.t("开发缓存", "Dev Caches"),
             Self::Queue => lang.t("待清理", "Review Queue"),
             Self::Activity => lang.t("操作记录", "Activity"),

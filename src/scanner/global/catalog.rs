@@ -137,6 +137,10 @@ const PIP: Root = root(
 macro_rules! rule {
     ($tool:literal, $language:ident, $name:literal, $english:literal, $root:expr, $suffix:literal,
      $select:expr, $readonly:literal, $zh:literal, $en:literal) => {
+        rule!($tool, $language, $name, $english, $root, $suffix, $select, $readonly, None, $zh, $en)
+    };
+    ($tool:literal, $language:ident, $name:literal, $english:literal, $root:expr, $suffix:literal,
+     $select:expr, $readonly:literal, $cmd:expr, $zh:literal, $en:literal) => {
         Rule {
             tool: $tool,
             language: CacheLanguage::$language,
@@ -148,6 +152,7 @@ macro_rules! rule {
             split: !matches!($select, Whole),
             select: $select,
             inspect_only: $readonly,
+            safe_command: $cmd,
             purpose: [$zh, $en],
         }
     };
@@ -388,8 +393,9 @@ pub const RULES: &[Rule] = &[
         "store",
         Versioned(&["v"]),
         true,
-        "pnpm 项目可能直接引用共享内容库，按版本查看占用。",
-        "Projects may reference this shared store. Inspect its size by store version."
+        Some("pnpm store prune"),
+        "pnpm 项目通过硬链接引用共享内容库，请使用官方命令安全裁剪未引用包。",
+        "Projects hardlink into this shared store. Use pnpm's official prune command to clean safely."
     ),
     // https://pip.pypa.io/en/stable/topics/caching/
     rule!(
@@ -434,8 +440,9 @@ pub const RULES: &[Rule] = &[
             "built-wheels-v"
         ]),
         true,
-        "uv 管理这些共享缓存。使用 uv cache prune 或 uv cache clean 处理。",
-        "uv manages these shared cache buckets. Use uv cache prune or uv cache clean to manage them."
+        Some("uv cache prune"),
+        "uv 通过硬链接共享缓存分桶，请使用官方命令清理未被引用的旧缓存。",
+        "uv hardlinks these shared cache buckets. Use uv cache prune to safely reclaim unused space."
     ),
     rule!(
         "Poetry",
@@ -541,8 +548,9 @@ pub const RULES: &[Rule] = &[
         "",
         Folders,
         true,
-        "NuGet 下载元数据与 HTTP 响应，可用 dotnet nuget locals http-cache --clear 清理。",
-        "HTTP responses and metadata managed by NuGet. Use dotnet nuget locals http-cache --clear."
+        Some("dotnet nuget locals http-cache --clear"),
+        "NuGet 管理的 HTTP 缓存，建议使用官方命令清理。",
+        "HTTP responses managed by NuGet. Use dotnet nuget locals http-cache --clear."
     ),
     // RubyGems' spec cache contains downloaded registry indexes, separate from GEM_HOME.
     rule!(
@@ -583,8 +591,9 @@ pub const RULES: &[Rule] = &[
         "hosted",
         Domain,
         true,
-        "Dart 和 Flutter 项目会引用这些已展开的包，按托管来源查看占用。",
-        "Dart and Flutter projects may reference these unpacked packages. Inspect storage by package host."
+        Some("dart pub cache clean"),
+        "Dart 和 Flutter 项目直接引用这里的已展开包，建议使用官方命令清理后重新获取。",
+        "Dart and Flutter projects directly reference these unpacked packages. Use dart pub cache clean."
     ),
     // https://cabal.readthedocs.io/en/stable/config.html#repository-specification
     rule!(

@@ -312,15 +312,15 @@ impl SweeperApp {
                     if compact {
                         ui.column().w_fill().gap(10).children(|ui| {
                             for card in &cards {
-                                if category_card(ui, pal, lang, card) {
+                                if category_card(ui, pal, lang, card, true) {
                                     target_tab = Some(Tab::from(card.category));
                                 }
                             }
                         });
                     } else {
-                        ui.row().w_fill().gap(12).children(|ui| {
+                        ui.row().w_fill().items_stretch().gap(12).children(|ui| {
                             for card in &cards {
-                                if category_card(ui, pal, lang, card) {
+                                if category_card(ui, pal, lang, card, false) {
                                     target_tab = Some(Tab::from(card.category));
                                 }
                             }
@@ -421,114 +421,116 @@ impl SweeperApp {
         let padding = if compact { 20 } else { 28 };
         let mut rescan = false;
 
-        ui.scroll().fill().p(padding).gap(18).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .px(if compact { 20 } else { 26 })
-                .py(20)
-                .gap(16)
-                .rounded(16)
-                .bg(pal.hero_bg)
-                .children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text(lang.t("开发与 AI 空间体检", "Dev & AI Storage Check"))
-                            .text_size(12)
-                            .font_semibold()
-                            .text_color(pal.mint);
-                        ui.heading(lang.t("一键全盘扫描", "One-Click Full Scan"))
-                            .font_bold()
-                            .text_size(if compact { 26 } else { 32 })
-                            .text_color(pal.hero_ink);
-                        ui.text(lang.t(
-                            "一次扫描项目产物、工具链缓存与 AI 临时文件，自动区分安全项与高风险项。",
-                            "Scan build artifacts, dev caches, and AI temp files in one pass with smart risk tiers.",
-                        ))
-                        .text_size(13)
-                        .text_color(pal.hero_sub);
-                        ui.row().pt(8).gap(8).children(|ui| {
-                            if ui
-                                .button(lang.t("一键扫描", "Scan Now"))
-                                .primary()
-                                .icon(Icon::Refresh)
-                                .disabled(
-                                    self.manual_path.is_some()
-                                        || (self.root.is_none()
-                                            && !self.options.include_ai
-                                            && !self.options.include_global),
-                                )
-                                .clicked()
-                            {
-                                rescan = true;
-                            }
-                        });
-                    });
-                    if !compact {
-                        storage_illustration(ui, pal);
-                    }
-                });
-
-            self.workspace_bar(ui, pal, lang, &mut rescan);
-
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.heading(lang.t("扫描范围", "Scan Scope"))
-                    .text_size(17)
-                    .text_color(pal.ink);
-                ui.column()
+        ui.scroll().fill().p(padding).items_center().children(|ui| {
+            ui.column().w_fill().max_w(1040).gap(18).children(|ui| {
+                ui.row()
                     .w_fill()
-                    .border(1, pal.line)
-                    .rounded(12)
-                    .bg(pal.surface)
+                    .items_center()
+                    .px(if compact { 20 } else { 26 })
+                    .py(20)
+                    .gap(16)
+                    .rounded(16)
+                    .bg(pal.hero_bg)
                     .children(|ui| {
-                        scope_row(
-                            ui,
-                            pal,
-                            lang,
-                            ScanCategory::Projects,
-                            lang.t(
-                                "项目文件夹中的依赖与构建输出（闲置 14 天以上默认勾选）",
-                                "Dependencies and build outputs (idle 14+ days pre-selected)",
-                            ),
-                            |ui, _| {
-                                let label = if self.root.is_some() {
-                                    lang.t("已启用", "Enabled")
-                                } else {
-                                    lang.t("未选择目录", "No folder")
-                                };
-                                ui.text(label).text_sm().text_color(pal.muted);
-                            },
-                        );
-                        ui.separator();
-                        scope_row(
-                            ui,
-                            pal,
-                            lang,
-                            ScanCategory::Global,
-                            lang.t(
-                                "本机工具链共享的依赖与下载缓存",
-                                "Shared toolchain dependencies and downloads",
-                            ),
-                            |ui, title| {
-                                ui.switch(&mut self.options.include_global, "")
-                                    .aria_label(title);
-                            },
-                        );
-                        ui.separator();
-                        scope_row(
-                            ui,
-                            pal,
-                            lang,
-                            ScanCategory::Ai,
-                            lang.t(
-                                "本机 AI 工具缓存、Codex /tmp 临时目录与 Gemini 任务备份",
-                                "Local AI caches, Codex /tmp project dirs, and Gemini task backups",
-                            ),
-                            |ui, title| {
-                                ui.switch(&mut self.options.include_ai, "")
-                                    .aria_label(title);
-                            },
-                        );
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(lang.t("开发与 AI 空间体检", "Dev & AI Storage Check"))
+                                .text_size(12)
+                                .font_semibold()
+                                .text_color(pal.mint);
+                            ui.heading(lang.t("一键全盘扫描", "One-Click Full Scan"))
+                                .font_bold()
+                                .text_size(if compact { 26 } else { 32 })
+                                .text_color(pal.hero_ink);
+                            ui.text(lang.t(
+                                "一次扫描项目产物、工具链缓存与 AI 临时文件，自动区分安全项与高风险项。",
+                                "Scan build artifacts, dev caches, and AI temp files in one pass with smart risk tiers.",
+                            ))
+                            .text_size(13)
+                            .text_color(pal.hero_sub);
+                            ui.row().pt(8).gap(8).children(|ui| {
+                                if ui
+                                    .button(lang.t("一键扫描", "Scan Now"))
+                                    .primary()
+                                    .icon(Icon::Refresh)
+                                    .disabled(
+                                        self.manual_path.is_some()
+                                            || (self.root.is_none()
+                                                && !self.options.include_ai
+                                                && !self.options.include_global),
+                                    )
+                                    .clicked()
+                                {
+                                    rescan = true;
+                                }
+                            });
+                        });
+                        if !compact {
+                            storage_illustration(ui, pal);
+                        }
                     });
+
+                self.workspace_bar(ui, pal, lang, &mut rescan);
+
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.heading(lang.t("扫描范围", "Scan Scope"))
+                        .text_size(17)
+                        .text_color(pal.ink);
+                    ui.column()
+                        .w_fill()
+                        .border(1, pal.line)
+                        .rounded(12)
+                        .bg(pal.surface)
+                        .children(|ui| {
+                            scope_row(
+                                ui,
+                                pal,
+                                lang,
+                                ScanCategory::Projects,
+                                lang.t(
+                                    "项目文件夹中的依赖与构建输出（闲置 14 天以上默认勾选）",
+                                    "Dependencies and build outputs (idle 14+ days pre-selected)",
+                                ),
+                                |ui, _| {
+                                    let label = if self.root.is_some() {
+                                        lang.t("已启用", "Enabled")
+                                    } else {
+                                        lang.t("未选择目录", "No folder")
+                                    };
+                                    ui.text(label).text_sm().text_color(pal.muted);
+                                },
+                            );
+                            ui.separator();
+                            scope_row(
+                                ui,
+                                pal,
+                                lang,
+                                ScanCategory::Global,
+                                lang.t(
+                                    "本机工具链共享的依赖与下载缓存",
+                                    "Shared toolchain dependencies and downloads",
+                                ),
+                                |ui, title| {
+                                    ui.switch(&mut self.options.include_global, "")
+                                        .aria_label(title);
+                                },
+                            );
+                            ui.separator();
+                            scope_row(
+                                ui,
+                                pal,
+                                lang,
+                                ScanCategory::Ai,
+                                lang.t(
+                                    "本机 AI 缓存、Codex /tmp 临时目录与 Gemini 任务备份",
+                                    "Local AI caches, Codex /tmp project dirs, and Gemini task backups",
+                                ),
+                                |ui, title| {
+                                    ui.switch(&mut self.options.include_ai, "")
+                                        .aria_label(title);
+                                },
+                            );
+                        });
+                });
             });
         });
 
@@ -810,9 +812,43 @@ fn category_card(
     pal: Palette,
     lang: Lang,
     card: &CategoryOverview,
+    compact: bool,
 ) -> bool {
     let (icon, title, accent, tint) = category::info(card.category, lang, pal);
-    let (_, response) = ui
+    let (primary_line, primary_color) = if card.count == 0 {
+        (lang.t("未发现可清理项", "Nothing to clean").to_owned(), pal.muted)
+    } else if card.selected_count > 0 {
+        let text = if lang.is_en() {
+            format!("{} selected · {}", card.selected_count, format_bytes(card.selected_bytes))
+        } else {
+            format!("已选 {} 项 · {}", card.selected_count, format_bytes(card.selected_bytes))
+        };
+        (text, pal.accent)
+    } else {
+        (lang.t("未勾选条目", "None selected").to_owned(), pal.muted)
+    };
+
+    let (secondary_line, secondary_color) = if card.review_count > 0 {
+        let text = if lang.is_en() {
+            format!("{} manual review · {}", card.review_count, format_bytes(card.review_bytes))
+        } else {
+            format!("{} 项需手动确认 · {}", card.review_count, format_bytes(card.review_bytes))
+        };
+        (text, pal.ochre)
+    } else if card.readonly_count > 0 {
+        let text = if lang.is_en() {
+            format!("{} protected · {}", card.readonly_count, format_bytes(card.readonly_bytes))
+        } else {
+            format!("{} 项受保护仅查看 · {}", card.readonly_count, format_bytes(card.readonly_bytes))
+        };
+        (text, pal.muted)
+    } else if card.count == 0 {
+        (lang.t("状态良好 · 点击查看详情", "All clean · Click to inspect").to_owned(), pal.muted)
+    } else {
+        (lang.t("点击进入核对明细", "Click to review items").to_owned(), pal.muted)
+    };
+
+    let mut container = ui
         .column()
         .w_fill()
         .p(16)
@@ -820,100 +856,43 @@ fn category_card(
         .rounded(12)
         .bg(pal.surface)
         .border(1, pal.line)
-        .hover(|s| s.border(1, accent))
-        .children_with_response(|ui| {
-            ui.row().w_fill().items_center().gap(10).children(|ui| {
-                tile(ui, icon, accent, tint, 36);
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(title)
-                        .text_size(15)
-                        .font_semibold()
-                        .text_color(pal.ink);
-                    ui.text(lang.count_items(card.count))
-                        .text_size(12)
-                        .text_color(pal.muted);
-                });
-                ui.icon(Icon::ChevronRight).size(15).text_color(pal.muted);
+        .hover(|s| s.border(1, accent));
+    container = if compact { container.min_h(144) } else { container.h(156) };
+
+    let (_, response) = container.children_with_response(|ui| {
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            tile(ui, icon, accent, tint, 36);
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(title)
+                    .text_size(15)
+                    .font_semibold()
+                    .text_color(pal.ink)
+                    .truncate();
+                ui.text(lang.count_items(card.count))
+                    .text_size(12)
+                    .text_color(pal.muted);
             });
-
-            ui.text(format_bytes(card.bytes))
-                .text_size(24)
-                .font_bold()
-                .text_color(if card.bytes > 0 { accent } else { pal.muted });
-
-            ui.column().w_fill().gap(3).children(|ui| {
-                if card.count == 0 {
-                    ui.text(lang.t("未发现可清理项", "Nothing to clean"))
-                        .text_size(12)
-                        .text_color(pal.muted);
-                } else {
-                    let safe_line = if card.selected_count > 0 {
-                        if lang.is_en() {
-                            format!(
-                                "{} selected · {}",
-                                card.selected_count,
-                                format_bytes(card.selected_bytes)
-                            )
-                        } else {
-                            format!(
-                                "已选 {} 项 · {}",
-                                card.selected_count,
-                                format_bytes(card.selected_bytes)
-                            )
-                        }
-                    } else {
-                        lang.t("未勾选条目", "None selected").to_owned()
-                    };
-                    ui.text(safe_line)
-                        .text_size(12)
-                        .text_color(if card.selected_count > 0 {
-                            pal.accent
-                        } else {
-                            pal.muted
-                        })
-                        .truncate();
-
-                    if card.review_count > 0 {
-                        let review_line = if lang.is_en() {
-                            format!(
-                                "{} manual review · {}",
-                                card.review_count,
-                                format_bytes(card.review_bytes)
-                            )
-                        } else {
-                            format!(
-                                "{} 项需手动确认 · {}",
-                                card.review_count,
-                                format_bytes(card.review_bytes)
-                            )
-                        };
-                        ui.text(review_line)
-                            .text_size(12)
-                            .text_color(pal.ochre)
-                            .truncate();
-                    }
-                }
-                if card.readonly_count > 0 {
-                    let ro_line = if lang.is_en() {
-                        format!(
-                            "{} inspect only · {}",
-                            card.readonly_count,
-                            format_bytes(card.readonly_bytes)
-                        )
-                    } else {
-                        format!(
-                            "{} 项仅供查看 · {}",
-                            card.readonly_count,
-                            format_bytes(card.readonly_bytes)
-                        )
-                    };
-                    ui.text(ro_line)
-                        .text_size(12)
-                        .text_color(pal.muted)
-                        .truncate();
-                }
-            });
+            ui.icon(Icon::ChevronRight).size(15).text_color(pal.muted);
         });
+
+        ui.text(format_bytes(card.bytes))
+            .text_size(24)
+            .font_bold()
+            .text_color(if card.bytes > 0 { accent } else { pal.muted });
+
+        ui.spacer();
+
+        ui.column().w_fill().gap(3).children(|ui| {
+            ui.text(primary_line)
+                .text_size(12)
+                .text_color(primary_color)
+                .truncate();
+            ui.text(secondary_line)
+                .text_size(12)
+                .text_color(secondary_color)
+                .truncate();
+        });
+    });
 
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);

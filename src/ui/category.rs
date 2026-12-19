@@ -36,7 +36,7 @@ pub(super) fn info(
         ),
         ScanCategory::Ai => (
             Icon::Sparkle,
-            lang.t("AI 工具缓存", "AI Caches"),
+            lang.t("AI 缓存", "AI Caches"),
             pal.blue,
             pal.blue_tint,
         ),
