@@ -1,6 +1,6 @@
 [package]
 name = "sweeper"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "Apache-2.0"
 description = "Blazing-fast multi-language & AI agent temp artifact sweeper built with Rust + CPUI"
