@@ -118,6 +118,9 @@ struct SweeperApp {
     history: History,
     history_warning: Option<String>,
     activity_view: activity::ActivityView,
+    session_filter: activity::SessionFilter,
+    queue_filter: review::QueueFilter,
+    queue_query: String,
     batch_filter: Option<String>,
     viewed_batch: Option<String>,
     manual_path: Option<String>,
@@ -693,8 +696,12 @@ impl App for SweeperApp {
             WindowAction::OpenAndFocus => {
                 app.open_window(MAIN_WINDOW, self.window_options());
                 app.focus_window(MAIN_WINDOW);
+                crate::notify::activate_app();
             }
-            WindowAction::Focus => app.focus_window(MAIN_WINDOW),
+            WindowAction::Focus => {
+                app.focus_window(MAIN_WINDOW);
+                crate::notify::activate_app();
+            }
             WindowAction::Quit => app.quit(),
             WindowAction::None => {}
         }
@@ -898,6 +905,7 @@ fn local_date_time(time: std::time::SystemTime) -> String {
 pub fn run_gui() -> Result<(), cpui::Error> {
     let prefs = UserPrefs::load();
     let lang = prefs.lang;
+    let auto_scan = prefs.auto_scan_on_launch;
     let root = prefs.resolved_workspace();
     let mut app = SweeperApp {
         prefs,
@@ -906,7 +914,7 @@ pub fn run_gui() -> Result<(), cpui::Error> {
             include_ai: true,
             include_global: true,
         },
-        startup_scan_pending: true,
+        startup_scan_pending: auto_scan,
         ..Default::default()
     };
     match History::load() {
@@ -948,8 +956,10 @@ mod tests {
 
     #[test]
     fn closing_during_scan_continues_in_background_and_reopens_to_results() {
-        let mut app = SweeperApp::default();
-        app.worker = Some(dummy_worker(Job::Scan));
+        let mut app = SweeperApp {
+            worker: Some(dummy_worker(Job::Scan)),
+            ..Default::default()
+        };
         assert!(app.close_requested(MAIN_WINDOW));
         assert!(!app.progress.cancelled.load(Ordering::Relaxed));
         assert!(app.running_in_background);
@@ -973,8 +983,10 @@ mod tests {
 
     #[test]
     fn closing_during_cleanup_is_blocked_with_notice() {
-        let mut app = SweeperApp::default();
-        app.worker = Some(dummy_worker(Job::Trash));
+        let mut app = SweeperApp {
+            worker: Some(dummy_worker(Job::Trash)),
+            ..Default::default()
+        };
         assert!(!app.close_requested(MAIN_WINDOW));
         assert!(app.notices.is_some());
         assert!(!app.running_in_background);

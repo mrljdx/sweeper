@@ -693,7 +693,8 @@ fn codex_project_temp_dirs_in_tmp_are_discovered_and_guarded() {
     for entry in &snap.ai_temps {
         assert_eq!(entry.tool, AiToolKind::Codex);
         assert_eq!(entry.category, "Codex 临时项目目录 (/tmp)");
-        assert!(!entry.needs_manual_review);
+        // Heuristic /tmp project dirs allow VCS metadata, so they require manual review.
+        assert!(entry.needs_manual_review);
         assert!(entry.stamp.allows_vcs());
     }
     assert_eq!(
@@ -710,84 +711,105 @@ fn safe_default_paths_and_manual_review_stats_split_risk_tiers() {
     let safe_ai = f.file("safe_ai/output.log", true);
     let review_ai = f.file("review_ai/backup.txt", false);
     let safe_global = f.file("safe_global/cache.bin", true);
+    let readonly_global = f.file("readonly_global/repo.jar", true);
 
     let stamp = |p: &Path| PathStamp::inspect(p, &|_, _| true).unwrap().0;
-
-    let mut snap = ScanSnapshot::default();
-    snap.projects = vec![
-        ProjectReport {
-            name: "idle_proj".into(),
-            root_path: f.0.join("idle_proj"),
-            lang: crate::model::ProjectLang::Rust,
-            artifacts: vec![ArtifactEntry {
-                path: idle_artifact.clone(),
-                relative_label: "target".into(),
-                size_bytes: 100,
-                file_count: 1,
-                stamp: stamp(&idle_artifact),
-            }],
-            total_bytes: 100,
-            total_files: 1,
-            last_modified: Some(SystemTime::now() - Duration::from_secs(86_400 * 20)),
-            days_since_modified: 20,
-        },
-        ProjectReport {
-            name: "active_proj".into(),
-            root_path: f.0.join("active_proj"),
-            lang: crate::model::ProjectLang::Rust,
-            artifacts: vec![ArtifactEntry {
-                path: active_artifact.clone(),
-                relative_label: "target".into(),
-                size_bytes: 200,
-                file_count: 1,
-                stamp: stamp(&active_artifact),
-            }],
-            total_bytes: 200,
-            total_files: 1,
-            last_modified: Some(SystemTime::now()),
-            days_since_modified: 0,
-        },
-    ];
-    snap.ai_temps = vec![
-        AiTempEntry {
-            tool: AiToolKind::Codex,
-            category: "Codex 临时项目目录 (/tmp)".into(),
-            name: "safe_ai".into(),
-            path: safe_ai.clone(),
-            is_dir: false,
-            size_bytes: 300,
-            file_count: 1,
-            days_since_modified: 2,
-            needs_manual_review: false,
-            stamp: stamp(&safe_ai),
-        },
-        AiTempEntry {
-            tool: AiToolKind::Gemini,
-            category: "Gemini 任务文件备份".into(),
-            name: "review_ai".into(),
-            path: review_ai.clone(),
-            is_dir: false,
-            size_bytes: 400,
-            file_count: 1,
-            days_since_modified: 0,
-            needs_manual_review: true,
-            stamp: stamp(&review_ai),
-        },
-    ];
     let cleanable_rule = global::RULES.iter().find(|r| !r.inspect_only).unwrap();
-    snap.global_caches = vec![GlobalCacheEntry {
-        name: cleanable_rule.name.into(),
-        ecosystem: cleanable_rule.ecosystem.into(),
-        path: safe_global.clone(),
-        size_bytes: 500,
-        file_count: 1,
-        custom_location: false,
-        stamp: stamp(&safe_global),
-    }];
+    let readonly_rule = global::RULES.iter().find(|r| r.inspect_only).unwrap();
+
+    let snap = ScanSnapshot {
+        projects: vec![
+            ProjectReport {
+                name: "idle_proj".into(),
+                root_path: f.0.join("idle_proj"),
+                lang: crate::model::ProjectLang::Rust,
+                artifacts: vec![ArtifactEntry {
+                    path: idle_artifact.clone(),
+                    relative_label: "target".into(),
+                    size_bytes: 100,
+                    file_count: 1,
+                    stamp: stamp(&idle_artifact),
+                }],
+                total_bytes: 100,
+                total_files: 1,
+                last_modified: Some(SystemTime::now() - Duration::from_secs(86_400 * 20)),
+                days_since_modified: 20,
+            },
+            ProjectReport {
+                name: "active_proj".into(),
+                root_path: f.0.join("active_proj"),
+                lang: crate::model::ProjectLang::Rust,
+                artifacts: vec![ArtifactEntry {
+                    path: active_artifact.clone(),
+                    relative_label: "target".into(),
+                    size_bytes: 200,
+                    file_count: 1,
+                    stamp: stamp(&active_artifact),
+                }],
+                total_bytes: 200,
+                total_files: 1,
+                last_modified: Some(SystemTime::now()),
+                days_since_modified: 0,
+            },
+        ],
+        ai_temps: vec![
+            AiTempEntry {
+                tool: AiToolKind::Codex,
+                category: "Codex 任务临时文件".into(),
+                name: "safe_ai".into(),
+                path: safe_ai.clone(),
+                is_dir: false,
+                size_bytes: 300,
+                file_count: 1,
+                days_since_modified: 2,
+                needs_manual_review: false,
+                stamp: stamp(&safe_ai),
+            },
+            AiTempEntry {
+                tool: AiToolKind::Gemini,
+                category: "Gemini 任务文件备份".into(),
+                name: "review_ai".into(),
+                path: review_ai.clone(),
+                is_dir: false,
+                size_bytes: 400,
+                file_count: 1,
+                days_since_modified: 0,
+                needs_manual_review: true,
+                stamp: stamp(&review_ai),
+            },
+        ],
+        global_caches: vec![
+            GlobalCacheEntry {
+                name: cleanable_rule.name.into(),
+                ecosystem: cleanable_rule.ecosystem.into(),
+                path: safe_global.clone(),
+                size_bytes: 500,
+                file_count: 1,
+                custom_location: false,
+                stamp: stamp(&safe_global),
+            },
+            GlobalCacheEntry {
+                name: readonly_rule.name.into(),
+                ecosystem: readonly_rule.ecosystem.into(),
+                path: readonly_global.clone(),
+                size_bytes: 900,
+                file_count: 1,
+                custom_location: false,
+                stamp: stamp(&readonly_global),
+            },
+        ],
+        total_project_bytes: 300,
+        total_ai_bytes: 700,
+        total_global_bytes: 1400,
+        ..Default::default()
+    };
 
     let safe = snap.safe_default_paths();
     assert_eq!(safe, HashSet::from([idle_artifact, safe_ai, safe_global]));
     assert_eq!(snap.manual_review_stats(ScanCategory::Projects), (1, 200));
     assert_eq!(snap.manual_review_stats(ScanCategory::Ai), (1, 400));
     assert_eq!(snap.manual_review_stats(ScanCategory::Global), (0, 0));
+    assert_eq!(snap.inspect_only_global_stats(), (1, 900));
+    assert_eq!(snap.cleanable_total_bytes(), 1500);
+    assert_eq!(snap.grand_total_bytes(), 2400);
 }

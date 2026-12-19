@@ -1,10 +1,22 @@
 use super::*;
+use cpui::CursorIcon;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum QueueFilter {
+    #[default]
+    All,
+    Category(ScanCategory),
+    Failed,
+}
 
 struct Selected<'a> {
+    category: ScanCategory,
     name: &'a str,
     path: &'a Path,
     bytes: u64,
+    files: u64,
     source: &'a str,
+    manual_review: bool,
 }
 
 impl SweeperApp {
@@ -21,13 +33,17 @@ impl SweeperApp {
         let mut items = Vec::with_capacity(self.checked_paths.len());
         if let Some(s) = &self.snapshot {
             for p in &s.projects {
+                let manual_review = p.last_modified.is_none() || p.days_since_modified < 14;
                 for a in &p.artifacts {
                     if self.checked_paths.contains(&a.path) {
                         items.push(Selected {
+                            category: ScanCategory::Projects,
                             name: &a.relative_label,
                             path: &a.path,
                             bytes: a.size_bytes,
+                            files: a.file_count,
                             source: &p.name,
+                            manual_review,
                         });
                     }
                 }
@@ -35,10 +51,13 @@ impl SweeperApp {
             for a in &s.ai_temps {
                 if self.checked_paths.contains(&a.path) {
                     items.push(Selected {
+                        category: ScanCategory::Ai,
                         name: &a.name,
                         path: &a.path,
                         bytes: a.size_bytes,
+                        files: a.file_count,
                         source: lang.ai_tool(a.tool),
+                        manual_review: a.needs_manual_review,
                     });
                 }
             }
@@ -50,6 +69,7 @@ impl SweeperApp {
                         .unwrap_or(&g.name);
                     let split = rule.is_some_and(|r| r.split);
                     items.push(Selected {
+                        category: ScanCategory::Global,
                         name: if split {
                             g.path.file_name().and_then(|s| s.to_str()).unwrap_or(title)
                         } else {
@@ -57,7 +77,9 @@ impl SweeperApp {
                         },
                         path: &g.path,
                         bytes: g.size_bytes,
+                        files: g.file_count,
                         source: if split { title } else { &g.ecosystem },
+                        manual_review: false,
                     });
                 }
             }
@@ -126,29 +148,121 @@ impl SweeperApp {
     pub(super) fn queue(&mut self, ui: &mut Ui<'_>) {
         let pal = self.palette();
         let lang = self.prefs.lang;
-        let items = self.selection();
-        let bytes: u64 = items.iter().map(|i| i.bytes).sum();
-        let count = items.len();
+        let compact = ui.available_width() < 740.;
+        let mut query = std::mem::take(&mut self.queue_query);
+        let mut active_filter = self.queue_filter;
+        let all_failed = self.all_selected_failed();
+        let all_items = self.selection();
+        let total_bytes: u64 = all_items.iter().map(|i| i.bytes).sum();
+        let total_files: u64 = all_items.iter().map(|i| i.files).sum();
+        let total_count = all_items.len();
+
+        let mut cat_stats = [(0usize, 0u64); 3];
+        let mut failed_count = 0usize;
+        let mut failed_bytes = 0u64;
+        for item in &all_items {
+            let slot = item.category as usize;
+            cat_stats[slot].0 += 1;
+            cat_stats[slot].1 = cat_stats[slot].1.saturating_add(item.bytes);
+            if self.failed.contains_key(item.path) {
+                failed_count += 1;
+                failed_bytes = failed_bytes.saturating_add(item.bytes);
+            }
+        }
+        if matches!(active_filter, QueueFilter::Failed) && failed_count == 0 {
+            active_filter = QueueFilter::All;
+        }
+        if let QueueFilter::Category(cat) = active_filter
+            && cat_stats[cat as usize].0 == 0
+        {
+            active_filter = QueueFilter::All;
+        }
+
+        let needle = query.trim().to_lowercase();
+        let filtered_indices: Vec<usize> = all_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let matches_filter = match active_filter {
+                    QueueFilter::All => true,
+                    QueueFilter::Category(cat) => item.category == cat,
+                    QueueFilter::Failed => self.failed.contains_key(item.path),
+                };
+                if !matches_filter {
+                    return false;
+                }
+                needle.is_empty()
+                    || item.name.to_lowercase().contains(&needle)
+                    || item.source.to_lowercase().contains(&needle)
+                    || item
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
         let mut remove = None;
+        let mut remove_filtered = false;
         let mut detail = None;
         let mut clear = false;
         let mut browse = false;
-        let all_failed = self.all_selected_failed();
-        ui.column().fill().p(24).gap(14).children(|ui| {
-            ui.heading(Tab::Queue.label(lang))
-                .text_size(25)
-                .text_color(pal.ink);
-            if items.is_empty() {
-                empty(
-                    ui,
-                    pal,
-                    Icon::ClipboardCheck,
-                    lang.t("清单为空", "Queue is Empty"),
-                    lang.t(
-                        "勾选扫描结果中的文件或目录，即可在这里核对。",
-                        "Select files or folders from scan results to review them here.",
-                    ),
-                );
+        let mut next_filter = active_filter;
+        let pad = if compact { 18 } else { 24 };
+
+        ui.column().fill().p(pad).gap(14).children(|ui| {
+            // Header row
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.heading(Tab::Queue.label(lang))
+                        .text_size(if compact { 22 } else { 25 })
+                        .text_color(pal.ink);
+                    if total_count > 0 {
+                        let sub = if lang.is_en() {
+                            format!(
+                                "{} · {} · {} — Items moved to Trash remain restorable",
+                                lang.count_items(total_count),
+                                lang.count_files(total_files),
+                                format_bytes(total_bytes)
+                            )
+                        } else {
+                            format!(
+                                "共 {total_count} 项 · {} · {} — 移入废纸篓后仍可恢复",
+                                lang.count_files(total_files),
+                                format_bytes(total_bytes)
+                            )
+                        };
+                        ui.text(sub).text_sm().text_color(pal.muted);
+                    }
+                });
+                if total_count > 0 {
+                    clear = ui
+                        .button(lang.t("清空清单", "Clear Queue"))
+                        .small()
+                        .ghost()
+                        .clicked();
+                }
+            });
+
+            if all_items.is_empty() {
+                ui.column()
+                    .fill()
+                    .bg(pal.surface)
+                    .border(1, pal.line)
+                    .rounded(12)
+                    .children(|ui| {
+                        empty(
+                            ui,
+                            pal,
+                            Icon::ClipboardCheck,
+                            lang.t("清单为空", "Queue is Empty"),
+                            lang.t(
+                                "勾选扫描结果中的文件或目录，即可在这里按分类核对并统一清理。",
+                                "Select files or folders from scan results to review and clean them here.",
+                            ),
+                        );
+                    });
                 if ui
                     .button(if self.snapshot.is_some() {
                         lang.t("浏览扫描结果", "Browse Results")
@@ -162,36 +276,84 @@ impl SweeperApp {
                 }
                 return;
             }
-            ui.row()
-                .w_fill()
-                .px(18)
-                .py(14)
-                .bg(pal.accent_tint)
-                .rounded(12)
-                .gap(12)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(Icon::ShieldCheck).text_color(pal.accent);
-                    ui.column().w_fill().gap(3).children(|ui| {
-                        let summary = if lang.is_en() {
-                            format!("{} selected  ·  {}", lang.count_items(count), format_bytes(bytes))
+
+            // Category breakdown filter cards
+            ui.row().w_fill().gap(10).children(|ui| {
+                if queue_filter_pill(
+                    ui,
+                    pal,
+                    Icon::Layers,
+                    lang.t("全部已选", "All Selected"),
+                    total_count,
+                    total_bytes,
+                    pal.accent,
+                    pal.accent_tint,
+                    active_filter == QueueFilter::All,
+                ) {
+                    next_filter = QueueFilter::All;
+                }
+                for category in ScanCategory::ALL {
+                    let (c_count, c_bytes) = cat_stats[category as usize];
+                    if c_count == 0 {
+                        continue;
+                    }
+                    let (icon, label, accent, tint) = category::info(category, lang, pal);
+                    if queue_filter_pill(
+                        ui,
+                        pal,
+                        icon,
+                        label,
+                        c_count,
+                        c_bytes,
+                        accent,
+                        tint,
+                        active_filter == QueueFilter::Category(category),
+                    ) {
+                        next_filter = QueueFilter::Category(category);
+                    }
+                }
+                if failed_count > 0
+                    && queue_filter_pill(
+                        ui,
+                        pal,
+                        Icon::Info,
+                        lang.t("回收失败", "Trash Failed"),
+                        failed_count,
+                        failed_bytes,
+                        pal.ochre,
+                        pal.ochre_tint,
+                        active_filter == QueueFilter::Failed,
+                    )
+                {
+                    next_filter = QueueFilter::Failed;
+                }
+            });
+
+            // Search & batch uncheck bar
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                let prompt = lang.t("筛选待清理路径或来源", "Filter paths or sources");
+                ui.text_input(&mut query)
+                    .icon(Icon::Search)
+                    .clearable()
+                    .placeholder(prompt)
+                    .aria_label(prompt);
+                if (active_filter != QueueFilter::All || !needle.is_empty())
+                    && !filtered_indices.is_empty()
+                    && ui
+                        .button(if lang.is_en() {
+                            format!("Remove {} shown", filtered_indices.len())
                         } else {
-                            format!("已选 {count} 项  ·  {}", format_bytes(bytes))
-                        };
-                        ui.text(summary).font_bold().text_color(pal.accent);
-                        ui.text(lang.t(
-                            "移入回收站后仍可恢复。清空系统回收站后，空间才会释放。",
-                            "Items moved to Trash can still be restored. Disk space is freed once you empty Trash.",
-                        ))
-                        .text_sm()
-                        .text_color(pal.muted);
-                    });
-                    clear = ui
-                        .button(lang.t("取消全选", "Clear All"))
+                            format!("移出当前 {} 项", filtered_indices.len())
+                        })
                         .small()
-                        .ghost()
-                        .clicked();
-                });
+                        .outline()
+                        .clicked()
+                {
+                    remove_filtered = true;
+                }
+            });
+
+            // Main list container
             ui.column()
                 .fill()
                 .bg(pal.surface)
@@ -199,92 +361,149 @@ impl SweeperApp {
                 .rounded(12)
                 .overflow_hidden()
                 .children(|ui| {
-                    ui.list(count).row_height(78).fill().show(|ui, index| {
-                        let i = &items[index];
-                        let reason = self.failed.get(i.path).map(|f| f.reason.as_str());
-                        ui.key(i.path, |ui| {
-                            ui.column().w_fill().gap(0).children(|ui| {
-                                ui.row()
-                                    .h(76)
-                                    .w_fill()
-                                    .px(14)
-                                    .gap(10)
-                                    .items_center()
-                                    .children(|ui| {
-                                        let mut selected = true;
-                                        if ui
-                                            .checkbox(&mut selected, "")
-                                            .aria_label(i.name)
-                                            .changed()
-                                        {
-                                            remove = Some(i.path.to_path_buf());
-                                        }
-                                        ui.column().w_fill().gap(3).children(|ui| {
-                                            ui.text(format!("{}  /  {}", i.source, i.name))
-                                                .font_semibold()
-                                                .text_color(pal.ink)
-                                                .truncate();
-                                            ui.text(i.path.display())
-                                                .mono()
-                                                .text_sm()
-                                                .text_color(pal.muted)
-                                                .truncate()
-                                                .tooltip(i.path.display());
-                                            if let Some(msg) = reason {
-                                                let prefix = lang.t("回收失败", "Trash failed");
-                                                ui.text(format!("{prefix} · {msg}"))
-                                                    .text_sm()
-                                                    .text_color(pal.ochre)
+                    if filtered_indices.is_empty() {
+                        empty(
+                            ui,
+                            pal,
+                            Icon::Search,
+                            lang.t("没有匹配的待清理条目", "No Matching Queue Items"),
+                            lang.t(
+                                "尝试清除搜索词或切换上方分类筛选。",
+                                "Try clearing the search query or switching the category filter.",
+                            ),
+                        );
+                        return;
+                    }
+                    ui.list(filtered_indices.len())
+                        .row_height(74)
+                        .fill()
+                        .show(|ui, row| {
+                            let i = &all_items[filtered_indices[row]];
+                            let reason = self.failed.get(i.path).map(|f| f.reason.as_str());
+                            let (cat_icon, _, cat_color, cat_tint) =
+                                category::info(i.category, lang, pal);
+                            ui.key(i.path, |ui| {
+                                ui.column().w_fill().gap(0).children(|ui| {
+                                    ui.row()
+                                        .h(72)
+                                        .w_fill()
+                                        .px(14)
+                                        .gap(10)
+                                        .items_center()
+                                        .children(|ui| {
+                                            let mut selected = true;
+                                            if ui
+                                                .checkbox(&mut selected, "")
+                                                .aria_label(i.name)
+                                                .changed()
+                                            {
+                                                remove = Some(i.path.to_path_buf());
+                                            }
+                                            tile(ui, cat_icon, cat_color, cat_tint, 32);
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.row().w_fill().items_center().gap(8).children(
+                                                    |ui| {
+                                                        ui.text(format!(
+                                                            "{}  /  {}",
+                                                            i.source, i.name
+                                                        ))
+                                                        .font_semibold()
+                                                        .text_color(pal.ink)
+                                                        .truncate();
+                                                        if i.manual_review {
+                                                            ui.text(lang.t(
+                                                                "手动确认项",
+                                                                "Manual review",
+                                                            ))
+                                                            .text_size(11)
+                                                            .font_medium()
+                                                            .text_color(pal.ochre);
+                                                        }
+                                                    },
+                                                );
+                                                ui.text(i.path.display())
+                                                    .mono()
+                                                    .text_size(12)
+                                                    .text_color(pal.muted)
                                                     .truncate()
-                                                    .tooltip(msg);
+                                                    .tooltip(i.path.display());
+                                                if let Some(msg) = reason {
+                                                    let prefix =
+                                                        lang.t("回收失败", "Trash failed");
+                                                    ui.text(format!("{prefix} · {msg}"))
+                                                        .text_size(11.5)
+                                                        .text_color(pal.ochre)
+                                                        .truncate()
+                                                        .tooltip(msg);
+                                                }
+                                            });
+                                            ui.column().items_end().gap(2).children(|ui| {
+                                                ui.text(format_bytes(i.bytes))
+                                                    .font_semibold()
+                                                    .text_color(pal.ink);
+                                                ui.text(lang.count_files(i.files))
+                                                    .text_size(11.5)
+                                                    .text_color(pal.muted);
+                                            });
+                                            if ui
+                                                .button(lang.t("复制路径", "Copy Path"))
+                                                .icon(Icon::Copy)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip(lang.t("复制完整路径", "Copy full path"))
+                                                .clicked()
+                                            {
+                                                ui.copy_text(i.path.to_string_lossy().as_ref());
+                                            }
+                                            if ui
+                                                .button(lang.t("查看完整路径", "Full Path"))
+                                                .icon(Icon::Info)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip(lang.t(
+                                                    "查看完整路径",
+                                                    "Inspect full path",
+                                                ))
+                                                .clicked()
+                                            {
+                                                let mut details = i.path.display().to_string();
+                                                if let Some(msg) = reason {
+                                                    details.push_str(&format!("\n\n{msg}"));
+                                                }
+                                                detail = Some((i.name.to_owned(), details));
                                             }
                                         });
-                                        ui.text(format_bytes(i.bytes))
-                                            .font_medium()
-                                            .text_color(pal.ink);
-                                        if ui.button(lang.t("复制路径", "Copy Path")).icon(Icon::Copy).icon_only().ghost().small()
-                                            .tooltip(lang.t("复制完整路径", "Copy full path")).clicked() {
-                                            ui.copy_text(i.path.to_string_lossy().as_ref());
-                                        }
-                                        if ui
-                                            .button(lang.t("查看完整路径", "Full Path"))
-                                            .icon(Icon::Info)
-                                            .icon_only()
-                                            .ghost()
-                                            .small()
-                                            .tooltip(lang.t("查看完整路径", "Inspect full path"))
-                                            .clicked()
-                                        {
-                                            let mut details = i.path.display().to_string();
-                                            if let Some(msg) = reason {
-                                                details.push_str(&format!("\n\n{msg}"));
-                                            }
-                                            detail = Some((i.name.to_owned(), details));
-                                        }
-                                    });
-                                ui.separator();
+                                    ui.separator();
+                                });
                             });
                         });
-                    });
                 });
         });
-        if count > 0 {
+        if total_count > 0 {
             ui.separator();
             ui.row()
                 .w_fill()
-                .px(24)
+                .px(pad)
                 .py(12)
                 .bg(pal.surface)
                 .gap(10)
                 .items_center()
                 .children(|ui| {
+                    ui.icon(Icon::ShieldCheck)
+                        .size(17)
+                        .text_color(if all_failed { pal.ochre } else { pal.accent });
                     ui.text(if all_failed {
                         lang.t(
-                            "所选项目上一次回收失败",
-                            "Previous attempt to move these items to Trash failed",
+                            "所选项目上一次回收失败，可重试或确认永久删除",
+                            "Previous Trash attempt failed. Retry or confirm permanent deletion.",
                         )
                     } else {
-                        lang.t("逐项核对后再继续", "Review each path before continuing")
+                        lang.t(
+                            "默认移入废纸篓，清空废纸篓后磁盘空间才会释放",
+                            "Items move to Trash first; space is freed when you empty Trash.",
+                        )
                     })
                     .text_sm()
                     .text_color(pal.muted);
@@ -297,12 +516,15 @@ impl SweeperApp {
                     {
                         ui.open_dialog("permanent");
                     }
+                    let btn_text = if all_failed {
+                        lang.t("重试移入回收站", "Retry Move to Trash").to_owned()
+                    } else if lang.is_en() {
+                        format!("Move to Trash ({})", format_bytes(total_bytes))
+                    } else {
+                        format!("移入回收站 ({})", format_bytes(total_bytes))
+                    };
                     if ui
-                        .button(if all_failed {
-                            lang.t("重试移入回收站", "Retry Move to Trash")
-                        } else {
-                            lang.t("移入回收站", "Move to Trash")
-                        })
+                        .button(btn_text)
                         .primary()
                         .icon(Icon::Trash)
                         .clicked()
@@ -311,11 +533,28 @@ impl SweeperApp {
                     }
                 });
         }
+        let to_remove: Vec<PathBuf> = if remove_filtered {
+            filtered_indices
+                .into_iter()
+                .map(|idx| all_items[idx].path.to_path_buf())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        drop(all_items);
+
+        self.queue_query = query;
+        self.queue_filter = next_filter;
+        for path in to_remove {
+            self.checked_paths.remove(&path);
+        }
         if let Some(path) = remove {
             self.checked_paths.remove(&path);
         }
         if clear {
             self.checked_paths.clear();
+            self.queue_query.clear();
+            self.queue_filter = QueueFilter::All;
         }
         if browse {
             self.tab = if self.snapshot.is_some() {
@@ -340,12 +579,12 @@ impl SweeperApp {
                 )
                 .description(if lang.is_en() {
                     format!(
-                        "{} currently selected will be cleared after the new scan completes.",
+                        "{} currently selected will be updated after the new scan completes.",
                         lang.count_items(self.checked_paths.len())
                     )
                 } else {
                     format!(
-                        "新扫描完成后，当前勾选的 {} 项将从清单移除。",
+                        "新扫描完成后，当前勾选的 {} 项将按最新结果重新计算。",
                         self.checked_paths.len()
                     )
                 })
@@ -439,6 +678,49 @@ impl SweeperApp {
             });
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_filter_pill(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    icon: Icon,
+    label: &str,
+    count: usize,
+    bytes: u64,
+    accent: cpui::Color,
+    tint: cpui::Color,
+    active: bool,
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .w_fill()
+        .px(12)
+        .py(9)
+        .gap(9)
+        .items_center()
+        .rounded(10)
+        .bg(if active { tint } else { pal.surface })
+        .border(1, if active { accent } else { pal.line })
+        .hover(|s| s.border(1, accent))
+        .children_with_response(|ui| {
+            tile(ui, icon, accent, if active { pal.surface } else { tint }, 28);
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(label)
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(if active { accent } else { pal.ink })
+                    .truncate();
+                ui.text(format!("{count} · {}", format_bytes(bytes)))
+                    .text_size(11.5)
+                    .text_color(pal.muted)
+                    .truncate();
+            });
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    resp.clicked()
 }
 
 #[cfg(test)]

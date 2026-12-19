@@ -392,32 +392,69 @@ impl ScanSnapshot {
             .saturating_add(self.total_global_bytes)
     }
 
+    /// Total bytes across all cleanable entries (excluding read-only inspect-only global caches).
+    pub fn cleanable_total_bytes(&self) -> u64 {
+        let cleanable_global: u64 = self
+            .global_caches
+            .iter()
+            .filter(|g| !g.inspect_only())
+            .map(|g| g.size_bytes)
+            .sum();
+        self.total_project_bytes
+            .saturating_add(self.total_ai_bytes)
+            .saturating_add(cleanable_global)
+    }
+
+    /// Returns `(count, bytes)` for read-only (`inspect_only`) global caches.
+    pub fn inspect_only_global_stats(&self) -> (usize, u64) {
+        self.global_caches
+            .iter()
+            .filter(|g| g.inspect_only())
+            .fold((0, 0u64), |(n, b), g| (n + 1, b.saturating_add(g.size_bytes)))
+    }
+
     /// Smart safe selection: pre-selects low-risk rebuildable caches and idle (>=14d)
-    /// project artifacts while leaving active project builds and Gemini task backups
-    /// unchecked for manual user confirmation.
+    /// project artifacts while leaving active project builds and manual-review AI items
+    /// unchecked for user confirmation.
     pub fn safe_default_paths(&self) -> HashSet<PathBuf> {
         let mut paths = HashSet::new();
-        for project in &self.projects {
-            if project.last_modified.is_some() && project.days_since_modified >= 14 {
-                for artifact in &project.artifacts {
-                    paths.insert(artifact.path.clone());
+        for category in ScanCategory::ALL {
+            paths.extend(self.safe_default_paths_for(category));
+        }
+        paths
+    }
+
+    pub fn safe_default_paths_for(&self, category: ScanCategory) -> HashSet<PathBuf> {
+        let mut paths = HashSet::new();
+        match category {
+            ScanCategory::Projects => {
+                for project in &self.projects {
+                    if project.last_modified.is_some() && project.days_since_modified >= 14 {
+                        for artifact in &project.artifacts {
+                            paths.insert(artifact.path.clone());
+                        }
+                    }
                 }
             }
-        }
-        for item in &self.ai_temps {
-            if !item.needs_manual_review {
-                paths.insert(item.path.clone());
+            ScanCategory::Ai => {
+                for item in &self.ai_temps {
+                    if !item.needs_manual_review {
+                        paths.insert(item.path.clone());
+                    }
+                }
             }
-        }
-        for cache in &self.global_caches {
-            if !cache.inspect_only() {
-                paths.insert(cache.path.clone());
+            ScanCategory::Global => {
+                for cache in &self.global_caches {
+                    if !cache.inspect_only() {
+                        paths.insert(cache.path.clone());
+                    }
+                }
             }
         }
         paths
     }
 
-    /// Returns `(manual_count, manual_bytes)` for items in a category that are
+    /// Returns `(manual_count, manual_bytes)` for selectable items in a category that are
     /// intentionally left unchecked by default for user review.
     pub fn manual_review_stats(&self, category: ScanCategory) -> (usize, u64) {
         match category {
@@ -432,11 +469,8 @@ impl ScanSnapshot {
                 .iter()
                 .filter(|a| a.needs_manual_review)
                 .fold((0, 0u64), |(n, b), a| (n + 1, b.saturating_add(a.size_bytes))),
-            ScanCategory::Global => self
-                .global_caches
-                .iter()
-                .filter(|g| g.inspect_only())
-                .fold((0, 0u64), |(n, b), g| (n + 1, b.saturating_add(g.size_bytes))),
+            // Read-only global caches cannot be selected; report them via inspect_only_global_stats.
+            ScanCategory::Global => (0, 0),
         }
     }
 }

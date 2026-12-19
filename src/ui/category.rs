@@ -140,6 +140,10 @@ impl SweeperApp {
         let lang = self.prefs.lang;
         let pal = self.palette();
         let snap = self.snapshot.get_or_insert_with(ScanSnapshot::default);
+        let was_scanned = snap.has_category(category);
+        let prev_workspace = (category == ScanCategory::Projects)
+            .then(|| snap.metrics(category).and_then(|m| m.workspace.clone()))
+            .flatten();
         let before = self.checked_paths.len();
         let previous: HashMap<_, _> = snap
             .entries_in(category)
@@ -171,7 +175,13 @@ impl SweeperApp {
         let project_root = (category == ScanCategory::Projects)
             .then(|| snap.metrics(category).and_then(|m| m.workspace.clone()))
             .flatten();
-        self.browse.reset_unavailable_filters(category, snap);
+        let workspace_changed =
+            category == ScanCategory::Projects && prev_workspace != project_root;
+        if !was_scanned || workspace_changed {
+            self.checked_paths
+                .extend(snap.safe_default_paths_for(category));
+        }
+        self.browse.reset_unavailable_filters(category, snap, lang);
         if let Some(root) = project_root {
             self.root = Some(root.clone());
             if self.prefs.last_workspace.as_ref() != Some(&root) {
@@ -198,7 +208,7 @@ impl SweeperApp {
             )
         };
         self.note(title, detail, false);
-        let invalid = before - self.checked_paths.len();
+        let invalid = before.saturating_sub(self.checked_paths.len());
         if skipped > 0 || invalid > 0 {
             let mut notices = Vec::new();
             if skipped > 0 {

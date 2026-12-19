@@ -29,20 +29,20 @@ impl Palette {
             ink: Color::hex(0x1d1d1f),
             muted: Color::hex(0x6e6e73),
             accent: Color::hex(0x166850),
-            accent_tint: Color::hex(0xe6f3ee),
-            line: Color::hex(0xe2e5e9),
-            line_strong: Color::hex(0xc5cbd2),
+            accent_tint: Color::hex(0xe8f4ef),
+            line: Color::hex(0xe5e6ea),
+            line_strong: Color::hex(0xc9ccd2),
             surface: Color::hex(0xffffff),
-            sidebar: Color::hex(0xf2f3f5),
-            paper: Color::hex(0xf6f7f9),
-            hero_bg: Color::hex(0x153b30),
+            sidebar: Color::hex(0xf3f4f6),
+            paper: Color::hex(0xf5f5f7),
+            hero_bg: Color::hex(0x14382d),
             hero_ink: Color::hex(0xffffff),
             hero_sub: Color::hex(0xc9dfd6),
-            mint: Color::hex(0xa8e6b8),
-            blue: Color::hex(0x0a66c2),
-            blue_tint: Color::hex(0xe8f1fb),
-            ochre: Color::hex(0xa65f14),
-            ochre_tint: Color::hex(0xfbf1e4),
+            mint: Color::hex(0x9ee5b5),
+            blue: Color::hex(0x0071e3),
+            blue_tint: Color::hex(0xeaf3fc),
+            ochre: Color::hex(0xb25900),
+            ochre_tint: Color::hex(0xfdf2e6),
         }
     }
 
@@ -50,21 +50,21 @@ impl Palette {
         Self {
             dark: true,
             ink: Color::hex(0xf5f5f7),
-            muted: Color::hex(0x989da6),
-            accent: Color::hex(0x2ec292),
+            muted: Color::hex(0x98989d),
+            accent: Color::hex(0x30c997),
             accent_tint: Color::hex(0x1a332b),
-            line: Color::hex(0x31353c),
-            line_strong: Color::hex(0x484e58),
-            surface: Color::hex(0x22252a),
-            sidebar: Color::hex(0x1b1d21),
-            paper: Color::hex(0x15171a),
-            hero_bg: Color::hex(0x132b23),
+            line: Color::hex(0x32343a),
+            line_strong: Color::hex(0x484b53),
+            surface: Color::hex(0x23252a),
+            sidebar: Color::hex(0x1c1d21),
+            paper: Color::hex(0x16171a),
+            hero_bg: Color::hex(0x122a22),
             hero_ink: Color::hex(0xf5f5f7),
             hero_sub: Color::hex(0xacc7bc),
             mint: Color::hex(0x7ee0ae),
-            blue: Color::hex(0x52a8ff),
+            blue: Color::hex(0x4da3ff),
             blue_tint: Color::hex(0x1a2c3e),
-            ochre: Color::hex(0xf0a64c),
+            ochre: Color::hex(0xf5a642),
             ochre_tint: Color::hex(0x332719),
         }
     }
@@ -81,7 +81,7 @@ impl Palette {
         };
         let mut t = base
             .with_accent(self.accent)
-            .with_font_size(13.5)
+            .with_font_size(13.0)
             .with_radius(8.0);
         t.background = self.paper;
         t.foreground = self.ink;
@@ -91,13 +91,13 @@ impl Palette {
         t.border_strong = self.line_strong;
         t.muted = self.accent_tint;
         t.secondary = if self.dark {
-            Color::hex(0x2c3037)
+            Color::hex(0x2c2e34)
         } else {
-            Color::hex(0xe9ecf0)
+            Color::hex(0xebedf0)
         };
         t.secondary_foreground = self.ink;
-        t.row_height = 38.0;
-        t.control_height = 34.0;
+        t.row_height = 36.0;
+        t.control_height = 32.0;
         t
     }
 }
@@ -122,13 +122,15 @@ pub(super) fn mark(ui: &mut Ui<'_>, size: i32) {
 }
 
 pub(super) fn tile(ui: &mut Ui<'_>, icon: IconName, color: Color, background: Color, size: i32) {
+    let radius = (size / 3).clamp(6, 10);
+    let icon_size = (size / 2 + 1).clamp(14, 22);
     ui.column()
         .size(size, size)
         .center()
-        .rounded(10)
+        .rounded(radius)
         .bg(background)
         .children(|ui| {
-            ui.icon(icon).size(18).text_color(color);
+            ui.icon(icon).size(icon_size).text_color(color);
         });
 }
 

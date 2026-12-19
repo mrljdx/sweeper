@@ -49,13 +49,14 @@ impl BrowseState {
         &mut self,
         category: crate::model::ScanCategory,
         snap: &ScanSnapshot,
+        lang: Lang,
     ) {
         use crate::model::ScanCategory;
         let (valid, filter) = match category {
             ScanCategory::Projects => (
                 snap.projects
                     .iter()
-                    .any(|p| p.lang.label() == self.projects.scope),
+                    .any(|p| lang.project_lang(p.lang) == self.projects.scope),
                 &mut self.projects,
             ),
             ScanCategory::Ai => {

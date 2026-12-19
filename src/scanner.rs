@@ -277,7 +277,8 @@ fn scan_one(
                         size_bytes,
                         file_count,
                         days_since_modified,
-                        needs_manual_review: false,
+                        // Heuristic /tmp project dirs allow VCS metadata, so require manual review.
+                        needs_manual_review: matches!(candidate.source, Source::AiTmpDir(_, _)),
                         stamp,
                     });
                 }

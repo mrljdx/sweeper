@@ -8,7 +8,7 @@ pub(super) fn discover(
     let mut reports: Vec<ProjectReport> = Vec::new();
     let mut candidates = Vec::new();
     let mut pending: Vec<(PathBuf, Option<usize>)> = vec![(root.to_owned(), None)];
-    let home = dirs::home_dir();
+    let home = dirs::home_dir().map(|h| h.canonicalize().unwrap_or(h));
     #[cfg(unix)]
     let root_device = fs::metadata(root)
         .ok()

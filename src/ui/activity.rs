@@ -1,11 +1,141 @@
 use super::*;
-use cpui::{Color, Rect, Ui};
+use cpui::{Align, Color, Rect, Ui};
+use std::collections::HashSet;
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ActivityView {
     #[default]
     History,
     Session,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SessionFilter {
+    #[default]
+    All,
+    Cleaned,
+    Issues,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DayBucket {
+    day_index: i64,
+    month: u32,
+    day: u32,
+    bytes: u64,
+    runs: usize,
+    items: u64,
+}
+
+struct ActivitySummary {
+    today_bytes: u64,
+    today_runs: usize,
+    week_bytes: u64,
+    week_runs: usize,
+    active_days: usize,
+    daily_14: Vec<DayBucket>,
+}
+
+fn civil_to_days(y: i32, m: i32, d: i32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (m + if m > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn local_day_tuple(time: SystemTime) -> Option<(i64, u32, u32)> {
+    if let Some((y, mo, d, _, _, _)) = local_parts(time) {
+        return Some((civil_to_days(y, mo, d), mo as u32, d as u32));
+    }
+    let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86_400) as i64;
+    let (_, mo, d) = days_to_civil(days);
+    Some((days, mo, d))
+}
+
+fn days_to_civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn summarize_history(batches: &[Batch], now: SystemTime) -> ActivitySummary {
+    let (today_idx, _, _) = local_day_tuple(now).unwrap_or((0, 1, 1));
+    let mut daily_14 = Vec::with_capacity(14);
+    for offset in (0..14).rev() {
+        let idx = today_idx - offset;
+        let (_, month, day) = days_to_civil(idx);
+        daily_14.push(DayBucket {
+            day_index: idx,
+            month,
+            day,
+            bytes: 0,
+            runs: 0,
+            items: 0,
+        });
+    }
+
+    let mut today_bytes = 0u64;
+    let mut today_runs = 0usize;
+    let mut week_bytes = 0u64;
+    let mut week_runs = 0usize;
+    let mut active_set = HashSet::new();
+
+    for batch in batches {
+        let bytes = batch.moved.bytes.saturating_add(batch.deleted.bytes);
+        let items = batch.moved.items.saturating_add(batch.deleted.items);
+        let Some((day_idx, _, _)) = local_day_tuple(batch.at) else {
+            continue;
+        };
+        active_set.insert(day_idx);
+        let diff = today_idx - day_idx;
+        if diff == 0 {
+            today_bytes = today_bytes.saturating_add(bytes);
+            today_runs += 1;
+        }
+        if (0..7).contains(&diff) {
+            week_bytes = week_bytes.saturating_add(bytes);
+            week_runs += 1;
+        }
+        if (0..14).contains(&diff) {
+            let slot = (13 - diff) as usize;
+            daily_14[slot].bytes = daily_14[slot].bytes.saturating_add(bytes);
+            daily_14[slot].runs += 1;
+            daily_14[slot].items = daily_14[slot].items.saturating_add(items);
+        }
+    }
+
+    ActivitySummary {
+        today_bytes,
+        today_runs,
+        week_bytes,
+        week_runs,
+        active_days: active_set.len(),
+        daily_14,
+    }
+}
+
+fn relative_day_tag(time: SystemTime, today_idx: i64, lang: Lang) -> String {
+    let Some((day_idx, month, day)) = local_day_tuple(time) else {
+        return "—".into();
+    };
+    match today_idx - day_idx {
+        0 => lang.t("今天", "Today").into(),
+        1 => lang.t("昨天", "Yesterday").into(),
+        _ => format!("{month:02}-{day:02}"),
+    }
 }
 
 impl SweeperApp {
@@ -18,35 +148,58 @@ impl SweeperApp {
             .enumerate()
             .rev()
             .filter(|(_, r)| self.batch_filter.is_none() || r.batch_id == self.batch_filter)
+            .filter(|(_, r)| match self.session_filter {
+                SessionFilter::All => true,
+                SessionFilter::Cleaned => !r.warning,
+                SessionFilter::Issues => r.warning,
+            })
             .map(|(i, _)| i)
             .collect();
-        if self.batch_filter.is_some() {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.text(lang.t("当前批次的文件与操作", "Files in Selected Batch"))
-                    .font_medium()
-                    .text_color(pal.ink);
-                ui.spacer();
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.segmented(&mut self.session_filter)
+                .small()
+                .aria_label(lang.t("明细筛选", "Filter details"))
+                .children(|group| {
+                    group.item(SessionFilter::All, lang.t("全部", "All"));
+                    group.item(SessionFilter::Cleaned, lang.t("正常完成", "Completed"));
+                    group.item(SessionFilter::Issues, lang.t("跳过与警告", "Warnings"));
+                });
+            if self.batch_filter.is_some() {
+                ui.text(lang.t("· 仅显示所选批次", "· Filtered to selected batch"))
+                    .text_sm()
+                    .text_color(pal.accent);
                 if ui
-                    .button(lang.t("显示全部明细", "Show All"))
+                    .button(lang.t("显示全部批次", "Show All Batches"))
                     .small()
                     .ghost()
                     .clicked()
                 {
                     self.batch_filter = None;
                 }
-            });
-        }
+            }
+            ui.spacer();
+            ui.text(lang.count_items(indices.len()))
+                .text_sm()
+                .text_color(pal.muted);
+        });
         if indices.is_empty() {
-            empty(
-                ui,
-                pal,
-                Icon::History,
-                lang.t("本次运行暂无明细", "No Session Activity Yet"),
-                lang.t(
-                    "完成扫描或清理后，可在这里核对文件路径与原因。",
-                    "Scan and cleanup details from this session will appear here.",
-                ),
-            );
+            ui.column()
+                .fill()
+                .bg(pal.surface)
+                .border(1, pal.line)
+                .rounded(12)
+                .children(|ui| {
+                    empty(
+                        ui,
+                        pal,
+                        Icon::History,
+                        lang.t("暂无匹配的本次明细", "No Matching Session Details"),
+                        lang.t(
+                            "完成扫描或清理后，可在这里核对每条文件路径与处理结果。",
+                            "Scan and cleanup details from this session will appear here.",
+                        ),
+                    );
+                });
             return;
         }
         ui.column()
@@ -58,7 +211,7 @@ impl SweeperApp {
             .children(|ui| {
                 ui.list(indices.len())
                     .fill()
-                    .row_height(65)
+                    .row_height(64)
                     .show(|ui, row| {
                         let index = indices[row];
                         let record = &self.records[index];
@@ -66,23 +219,31 @@ impl SweeperApp {
                             ui.column().w_fill().children(|ui| {
                                 ui.row()
                                     .w_fill()
-                                    .h(63)
+                                    .h(62)
                                     .px(14)
                                     .items_center()
                                     .gap(12)
                                     .children(|ui| {
-                                        ui.icon(if record.warning {
-                                            Icon::Info
-                                        } else {
-                                            Icon::Check
-                                        })
-                                        .size(17)
-                                        .text_color(if record.warning {
-                                            pal.ochre
-                                        } else {
-                                            pal.accent
-                                        });
-                                        ui.column().w_fill().gap(4).children(|ui| {
+                                        tile(
+                                            ui,
+                                            if record.warning {
+                                                Icon::Info
+                                            } else {
+                                                Icon::Check
+                                            },
+                                            if record.warning {
+                                                pal.ochre
+                                            } else {
+                                                pal.accent
+                                            },
+                                            if record.warning {
+                                                pal.ochre_tint
+                                            } else {
+                                                pal.accent_tint
+                                            },
+                                            30,
+                                        );
+                                        ui.column().w_fill().gap(3).children(|ui| {
                                             ui.text(&record.title)
                                                 .font_semibold()
                                                 .text_color(pal.ink);
@@ -150,28 +311,40 @@ impl SweeperApp {
     pub(super) fn activity(&mut self, ui: &mut Ui<'_>) {
         let pal = self.palette();
         let lang = self.prefs.lang;
-        let compact = ui.available_width() < 740.;
+        let compact = ui.available_width() < 760.;
+        let now = SystemTime::now();
+        let (today_idx, _, _) = local_day_tuple(now).unwrap_or((0, 1, 1));
+        let summary = summarize_history(&self.history.batches, now);
         let moved = self.history.moved;
         let deleted = self.history.deleted;
         let handled = moved.bytes.saturating_add(deleted.bytes);
+        let total_items = moved.items.saturating_add(deleted.items);
+        let total_files = moved.files.saturating_add(deleted.files);
+        let runs = self.history.batches.len();
+
         ui.column()
             .fill()
-            .p(if compact { 18 } else { 26 })
-            .gap(if compact { 10 } else { 14 })
+            .p(if compact { 18 } else { 24 })
+            .gap(if compact { 12 } else { 14 })
             .children(|ui| {
+                // Header
                 ui.row().w_fill().items_center().gap(12).children(|ui| {
                     ui.heading(lang.t("清理成效", "Cleanup Activity"))
-                        .text_size(if compact { 24 } else { 28 })
+                        .text_size(if compact { 22 } else { 26 })
                         .text_color(pal.ink);
                     ui.spacer();
                     ui.icon(Icon::History).size(15).text_color(pal.muted);
-                    let batches_text = if lang.is_en() {
-                        format!("{} runs", self.history.batches.len())
+                    let badge = if lang.is_en() {
+                        format!(
+                            "{runs} runs · {} active days",
+                            summary.active_days
+                        )
                     } else {
-                        format!("共 {} 次清理", self.history.batches.len())
+                        format!("累计 {runs} 次清理 · 活跃 {} 天", summary.active_days)
                     };
-                    ui.text(batches_text).text_sm().text_color(pal.muted);
+                    ui.text(badge).text_sm().text_color(pal.muted);
                 });
+
                 if let Some(msg) = &self.history_warning {
                     ui.text(msg).text_color(pal.ochre).text_sm();
                 }
@@ -186,123 +359,102 @@ impl SweeperApp {
                     };
                     ui.text(msg).text_color(pal.ochre).text_sm();
                 }
+
+                // Hero + 14-day daily cleanup trend
                 ui.row()
                     .w_fill()
-                    .px(22)
-                    .py(if compact { 14 } else { 20 })
+                    .px(20)
+                    .py(if compact { 14 } else { 18 })
                     .items_center()
                     .gap(20)
                     .rounded(14)
                     .bg(pal.hero_bg)
                     .children(|ui| {
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            ui.text(lang.t("累计处理占用", "TOTAL PROCESSED"))
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(lang.t("累计处理占用", "TOTAL RECLAIMED"))
                                 .text_color(pal.mint)
                                 .font_semibold()
-                                .text_size(12);
+                                .text_size(11.5);
                             ui.text(format_bytes(handled))
                                 .text_color(pal.hero_ink)
-                                .text_size(if compact { 32 } else { 38 })
+                                .text_size(if compact { 30 } else { 36 })
                                 .font_bold();
                             let sub = if lang.is_en() {
                                 format!(
-                                    "{}  ·  {}",
-                                    lang.count_items(moved.items.saturating_add(deleted.items) as usize),
-                                    lang.count_files(moved.files.saturating_add(deleted.files))
+                                    "{} · {} · Trash {} / Permanent {}",
+                                    lang.count_items(total_items as usize),
+                                    lang.count_files(total_files),
+                                    format_bytes(moved.bytes),
+                                    format_bytes(deleted.bytes),
                                 )
                             } else {
                                 format!(
-                                    "{} 项清理对象  ·  {} 个文件",
-                                    moved.items.saturating_add(deleted.items),
-                                    moved.files.saturating_add(deleted.files)
+                                    "{total_items} 项对象 · {total_files} 个文件 · 废纸篓 {} / 永久删除 {}",
+                                    format_bytes(moved.bytes),
+                                    format_bytes(deleted.bytes),
                                 )
                             };
-                            ui.text(sub).text_color(pal.hero_sub).text_sm();
+                            ui.text(sub).text_color(pal.hero_sub).text_size(12.5);
                         });
-                        if !self.history.batches.is_empty() {
-                            let values: Vec<_> = self
-                                .history
-                                .batches
-                                .iter()
-                                .take(8)
-                                .rev()
-                                .map(|b| b.moved.bytes.saturating_add(b.deleted.bytes))
-                                .collect();
-                            ui.column()
-                                .w(if compact { 130 } else { 176 })
-                                .gap(6)
-                                .children(|ui| {
-                                    let chart_title = if lang.is_en() {
-                                        format!("Last {} batches", values.len())
-                                    } else {
-                                        format!("最近 {} 批处理量", values.len())
-                                    };
-                                    ui.text(chart_title).text_color(pal.mint).text_sm();
-                                    ui.canvas(cpui::Sizing::FILL, 40).paint(|p| {
-                                        let (w, h) = p.size();
-                                        let step = w / 8.;
-                                        let max = values.iter().copied().max().unwrap_or(0).max(1);
-                                        for n in 0..8 {
-                                            p.rounded(
-                                                Rect::new(
-                                                    n as f32 * step,
-                                                    h - 2.,
-                                                    (step - 4.).max(1.),
-                                                    2.,
-                                                ),
-                                                1.,
-                                                Color::hex(0x537065),
-                                            );
-                                        }
-                                        for (i, &bytes) in values.iter().enumerate() {
-                                            if bytes == 0 {
-                                                continue;
-                                            }
-                                            let height = (bytes as f64 / max as f64 * h as f64)
-                                                .max(3.)
-                                                as f32;
-                                            let x = (8 - values.len() + i) as f32 * step;
-                                            p.rounded(
-                                                Rect::new(
-                                                    x,
-                                                    h - height,
-                                                    (step - 4.).max(1.),
-                                                    height,
-                                                ),
-                                                2.,
-                                                if i + 1 == values.len() {
-                                                    pal.mint
-                                                } else {
-                                                    Color::hex(0x87b59a)
-                                                },
-                                            );
-                                        }
-                                    });
-                                });
-                        } else {
-                            ui.icon(Icon::Layers).size(38).text_color(pal.mint);
+                        if !compact {
+                            daily_trend_chart(ui, pal, lang, &summary.daily_14);
                         }
                     });
+
+                // Time-horizon KPI strip: Today / Last 7 Days / Trash vs Permanent
                 ui.row().w_fill().items_stretch().gap(10).children(|ui| {
-                    stat(
+                    kpi_card(
                         ui,
                         pal,
-                        Icon::Trash,
-                        lang.t("累计移入回收站", "Moved to Trash"),
-                        moved.bytes,
-                        lang.t("清空回收站后才可能释放", "Freed after emptying Trash"),
+                        Icon::Sparkle,
+                        lang.t("今日清理", "Today"),
+                        format_bytes(summary.today_bytes),
+                        if summary.today_runs > 0 {
+                            if lang.is_en() {
+                                format!("{} runs today", summary.today_runs)
+                            } else {
+                                format!("今天已执行 {} 次清理", summary.today_runs)
+                            }
+                        } else {
+                            lang.t("今日尚未清理", "No cleanups today").to_owned()
+                        },
                         pal.accent,
+                        pal.accent_tint,
                     );
-                    stat(
+                    kpi_card(
                         ui,
                         pal,
-                        Icon::HardDrive,
-                        lang.t("永久删除估算释放", "Permanently Deleted"),
-                        deleted.bytes,
-                        lang.t("按永久删除文件的占用估算", "Estimated from deleted files"),
+                        Icon::Clock,
+                        lang.t("近 7 天清理", "Last 7 Days"),
+                        format_bytes(summary.week_bytes),
+                        if summary.week_runs > 0 {
+                            if lang.is_en() {
+                                format!("{} runs in past week", summary.week_runs)
+                            } else {
+                                format!("近一周共清理 {} 次", summary.week_runs)
+                            }
+                        } else {
+                            lang.t("近一周暂无记录", "No cleanups this week").to_owned()
+                        },
                         pal.blue,
+                        pal.blue_tint,
                     );
+                    if !compact {
+                        kpi_card(
+                            ui,
+                            pal,
+                            Icon::Trash,
+                            lang.t("移入废纸篓", "Moved to Trash"),
+                            format_bytes(moved.bytes),
+                            lang.t("清空废纸篓后释放空间", "Freed after emptying Trash")
+                                .to_owned(),
+                            pal.ochre,
+                            pal.ochre_tint,
+                        );
+                    }
                 });
+
+                // View switcher
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     let changed = ui
                         .segmented(&mut self.activity_view)
@@ -318,14 +470,15 @@ impl SweeperApp {
                     ui.spacer();
                     if !compact {
                         ui.text(if self.activity_view == ActivityView::History {
-                            lang.t("保存在本机", "Stored locally")
+                            lang.t("按时间倒序 · 保存在本机", "Newest first · Stored locally")
                         } else {
-                            lang.t("仅本次运行", "Current session only")
+                            lang.t("仅记录本次运行的文件路径", "Current session paths only")
                         })
                         .text_sm()
                         .text_color(pal.muted);
                     }
                 });
+
                 match self.activity_view {
                     ActivityView::Session => self.session_list(ui),
                     ActivityView::History if self.history.batches.is_empty() => {
@@ -341,8 +494,8 @@ impl SweeperApp {
                                     Icon::History,
                                     lang.t("暂无清理批次", "No Cleanup Batches Yet"),
                                     lang.t(
-                                        "每次清理完成后，占用和磁盘空间变化会自动保存在这里。",
-                                        "Each completed cleanup batch and disk space change will be saved here.",
+                                        "每次清理完成后，每日趋势、处理占用和可用空间变化会自动保存在这里。",
+                                        "Completed cleanup batches, daily trends, and disk space changes will appear here.",
                                     ),
                                 );
                             });
@@ -357,10 +510,10 @@ impl SweeperApp {
                             .children(|ui| {
                                 ui.list(self.history.batches.len())
                                     .fill()
-                                    .row_height(64)
+                                    .row_height(68)
                                     .show(|ui, row| {
                                         let batch = &self.history.batches[row];
-                                        if batch_row(ui, pal, lang, batch) {
+                                        if batch_row(ui, pal, lang, batch, today_idx) {
                                             self.viewed_batch = Some(batch.id.clone());
                                             ui.open_dialog("batch-detail");
                                         }
@@ -455,6 +608,88 @@ impl SweeperApp {
     }
 }
 
+fn daily_trend_chart(ui: &mut Ui<'_>, pal: Palette, lang: Lang, days: &[DayBucket]) {
+    let max_bytes = days.iter().map(|d| d.bytes).max().unwrap_or(0);
+    let active_in_14 = days.iter().filter(|d| d.bytes > 0).count();
+    let start_label = days
+        .first()
+        .map(|d| format!("{:02}-{:02}", d.month, d.day))
+        .unwrap_or_default();
+    let mid_label = days
+        .get(7)
+        .map(|d| format!("{:02}-{:02}", d.month, d.day))
+        .unwrap_or_default();
+    let peak_text = if max_bytes > 0 {
+        format_bytes(max_bytes)
+    } else {
+        lang.t("暂无数据", "No data").to_owned()
+    };
+
+    ui.column().w(268).gap(6).children(|ui| {
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(lang.t("近 14 天每日趋势", "14-Day Daily Trend"))
+                .text_color(pal.mint)
+                .font_medium()
+                .text_size(11.5);
+            ui.spacer();
+            ui.text(if active_in_14 > 0 {
+                if lang.is_en() {
+                    format!("Peak {peak_text}")
+                } else {
+                    format!("单日峰值 {peak_text}")
+                }
+            } else {
+                peak_text
+            })
+            .text_color(pal.hero_sub)
+            .text_size(11);
+        });
+
+        let values: Vec<u64> = days.iter().map(|d| d.bytes).collect();
+        ui.canvas(cpui::Sizing::FILL, 48).paint(move |p| {
+            let (w, h) = p.size();
+            let count = values.len().max(1);
+            let step = w / count as f32;
+            let bar_w = (step - 4.0).max(3.0);
+            let max_v = values.iter().copied().max().unwrap_or(0).max(1);
+
+            // Subtle mid & baseline hairlines
+            let guide = Color::hex(0x2d5144);
+            p.rect(Rect::new(0., h * 0.5, w, 1.), guide);
+            p.rect(Rect::new(0., h - 1., w, 1.), Color::hex(0x3e6858));
+
+            for (i, &bytes) in values.iter().enumerate() {
+                let x = i as f32 * step + (step - bar_w) * 0.5;
+                if bytes == 0 {
+                    p.rounded(Rect::new(x, h - 3., bar_w, 2.5), 1., Color::hex(0x3a5b4e));
+                    continue;
+                }
+                let ratio = bytes as f64 / max_v as f64;
+                let bar_h = ((h - 4.) as f64 * ratio).max(5.) as f32;
+                let color = if i + 1 == count {
+                    pal.mint
+                } else {
+                    Color::hex(0x74b898)
+                };
+                p.rounded(Rect::new(x, h - bar_h, bar_w, bar_h), 2.5, color);
+            }
+        });
+
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(start_label)
+                .text_size(10.5)
+                .text_color(pal.hero_sub);
+            ui.spacer();
+            ui.text(mid_label).text_size(10.5).text_color(pal.hero_sub);
+            ui.spacer();
+            ui.text(lang.t("今天", "Today"))
+                .text_size(10.5)
+                .font_medium()
+                .text_color(pal.mint);
+        });
+    });
+}
+
 fn space_label(change: Option<i64>, lang: Lang) -> String {
     match change {
         Some(0) => "0 B".into(),
@@ -467,17 +702,26 @@ fn space_label(change: Option<i64>, lang: Lang) -> String {
     }
 }
 
-fn batch_row(ui: &mut Ui<'_>, pal: Palette, lang: Lang, batch: &Batch) -> bool {
+fn batch_row(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
+    batch: &Batch,
+    today_idx: i64,
+) -> bool {
     let bytes = batch.moved.bytes.saturating_add(batch.deleted.bytes);
+    let files = batch.moved.files.saturating_add(batch.deleted.files);
     let incomplete = batch.failed.saturating_add(batch.skipped);
     let success = batch.moved.items > 0 || batch.deleted.items > 0;
+    let day_tag = relative_day_tag(batch.at, today_idx, lang);
     let mut open = false;
+
     ui.key(&batch.id, |ui| {
         ui.column().w_fill().children(|ui| {
             let (_, row) = ui
                 .row()
                 .w_fill()
-                .h(63)
+                .h(66)
                 .px(14)
                 .gap(12)
                 .items_center()
@@ -491,21 +735,41 @@ fn batch_row(ui: &mut Ui<'_>, pal: Palette, lang: Lang, batch: &Batch) -> bool {
                             Icon::Info
                         },
                         if success { pal.accent } else { pal.ochre },
-                        pal.paper,
+                        if success {
+                            pal.accent_tint
+                        } else {
+                            pal.ochre_tint
+                        },
                         34,
                     );
                     ui.column().w_fill().gap(3).children(|ui| {
-                        ui.text(local_date_time(batch.at))
-                            .font_semibold()
-                            .text_color(pal.ink);
+                        ui.row().items_center().gap(8).children(|ui| {
+                            ui.text(local_date_time(batch.at))
+                                .font_semibold()
+                                .text_color(pal.ink);
+                            ui.row()
+                                .px(7)
+                                .py(1)
+                                .rounded(999)
+                                .bg(pal.paper)
+                                .border(1, pal.line)
+                                .children(|ui| {
+                                    ui.text(&day_tag)
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(pal.muted);
+                                });
+                        });
                         let mut summary = if lang.is_en() {
                             format!(
-                                "{} trashed · {} deleted",
-                                batch.moved.items, batch.deleted.items
+                                "{} trashed · {} deleted · {}",
+                                batch.moved.items,
+                                batch.deleted.items,
+                                lang.count_files(files)
                             )
                         } else {
                             format!(
-                                "已回收 {} 项 · 永久删除 {} 项",
+                                "废纸篓 {} 项 · 永久删除 {} 项 · {files} 个文件",
                                 batch.moved.items, batch.deleted.items
                             )
                         };
@@ -519,21 +783,21 @@ fn batch_row(ui: &mut Ui<'_>, pal: Palette, lang: Lang, batch: &Batch) -> bool {
                         ui.text(summary).text_sm().text_color(pal.muted).truncate();
                     });
                     ui.column().items_end().gap(3).children(|ui| {
-                        let proc_text = if lang.is_en() {
-                            format!("Processed {}", format_bytes(bytes))
-                        } else {
-                            format!("处理 {}", format_bytes(bytes))
-                        };
-                        ui.text(proc_text).font_semibold().text_color(pal.accent);
+                        ui.text(format_bytes(bytes))
+                            .font_semibold()
+                            .text_size(14.5)
+                            .text_color(pal.ink);
                         if let Some(delta) = batch.space_change {
+                            let positive = delta > 0;
                             let sp_text = if lang.is_en() {
                                 format!("Free {}", space_label(Some(delta), lang))
                             } else {
                                 format!("可用空间 {}", space_label(Some(delta), lang))
                             };
                             ui.text(sp_text)
-                                .text_sm()
-                                .text_color(pal.muted)
+                                .text_size(11.5)
+                                .font_medium()
+                                .text_color(if positive { pal.accent } else { pal.muted })
                                 .tooltip(lang.t(
                                     "该批次操作期间，受影响本地磁盘的可用空间变化",
                                     "Local volume free space delta during this batch",
@@ -559,32 +823,120 @@ fn batch_row(ui: &mut Ui<'_>, pal: Palette, lang: Lang, batch: &Batch) -> bool {
     open
 }
 
-fn stat(
+#[allow(clippy::too_many_arguments)]
+fn kpi_card(
     ui: &mut Ui<'_>,
     pal: Palette,
     icon: Icon,
     label: &str,
-    bytes: u64,
-    hint: &str,
+    value: String,
+    hint: String,
     color: Color,
+    tint: Color,
 ) {
-    ui.column()
+    ui.row()
         .w_fill()
-        .px(16)
+        .px(14)
         .py(12)
-        .gap(3)
+        .gap(12)
+        .items_center()
         .rounded(12)
         .border(1, pal.line)
         .bg(pal.surface)
         .children(|ui| {
-            ui.row().items_center().gap(7).children(|ui| {
-                ui.icon(icon).size(15).text_color(color);
-                ui.text(label).text_sm().font_medium().text_color(pal.ink);
+            tile(ui, icon, color, tint, 34);
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(label)
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(pal.muted);
+                ui.text(value)
+                    .font_bold()
+                    .text_size(19)
+                    .text_color(pal.ink)
+                    .text_align(Align::Start);
+                ui.text(hint)
+                    .text_size(11.5)
+                    .text_color(pal.muted)
+                    .truncate();
             });
-            ui.text(format_bytes(bytes))
-                .font_bold()
-                .text_size(21)
-                .text_color(pal.ink);
-            ui.text(hint).text_color(pal.muted).text_sm();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::Amount;
+
+    fn make_batch(id: &str, at: SystemTime, moved_bytes: u64, deleted_bytes: u64) -> Batch {
+        Batch {
+            id: id.into(),
+            at,
+            moved: Amount {
+                bytes: moved_bytes,
+                files: 10,
+                items: 1,
+            },
+            deleted: Amount {
+                bytes: deleted_bytes,
+                files: 2,
+                items: if deleted_bytes > 0 { 1 } else { 0 },
+            },
+            skipped: 0,
+            failed: 0,
+            space_change: None,
+        }
+    }
+
+    #[test]
+    fn summarize_history_aggregates_today_week_and_14_day_buckets() {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        let batches = vec![
+            make_batch("b1", now, 1_000, 200),
+            make_batch("b2", now - day * 3, 5_000, 0),
+            make_batch("b3", now - day * 10, 8_000, 0),
+            make_batch("b4", now - day * 20, 9_000, 0),
+        ];
+        let summary = summarize_history(&batches, now);
+        assert_eq!(summary.today_bytes, 1_200);
+        assert_eq!(summary.today_runs, 1);
+        assert_eq!(summary.week_bytes, 6_200);
+        assert_eq!(summary.week_runs, 2);
+        assert_eq!(summary.active_days, 4);
+        assert_eq!(summary.daily_14.len(), 14);
+        assert_eq!(summary.daily_14[13].bytes, 1_200);
+        assert_eq!(summary.daily_14[10].bytes, 5_000);
+        assert_eq!(summary.daily_14[3].bytes, 8_000);
+    }
+
+    #[test]
+    fn activity_page_renders_kpi_cards_and_history_list_with_nonzero_bounds() {
+        use cpui::{Context, Offscreen};
+
+        let now = SystemTime::now();
+        let mut app = SweeperApp {
+            tab: Tab::Activity,
+            ..Default::default()
+        };
+        app.prefs.lang = Lang::En;
+        app.history.include(make_batch("b-now", now, 2_048_000, 0));
+
+        let mut target = Offscreen::new(1280., 820., 1.).unwrap();
+        let mut ctx = Context::new(app.palette().to_theme());
+        ctx.frame(&mut target, &mut app);
+
+        let nodes = ctx.accessibility().nodes;
+        for expected in ["History", "This Session", "Details"] {
+            let bounds = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(expected))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("expected `{expected}` in Activity view"));
+            assert!(
+                bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0,
+                "control `{expected}` collapsed in Activity view: {bounds:?}"
+            );
+        }
+    }
 }

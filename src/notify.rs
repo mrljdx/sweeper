@@ -111,6 +111,21 @@ mod macos {
         let _ = ensure_delegate();
     }
 
+    pub(super) fn activate_app() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
+    }
+
+    pub(super) fn request_dock_attention() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
+        }
+    }
+
     pub(super) fn deliver(
         title: &'static str,
         subtitle: &'static str,
@@ -118,21 +133,20 @@ mod macos {
         reopen_requested: Arc<AtomicBool>,
         waker: cpui::Waker,
     ) {
-        set_reopen_target(reopen_requested, waker);
+        set_reopen_target(reopen_requested, waker.clone());
         let Some(center) = ensure_delegate() else {
             // Running as a bare CLI binary (e.g. `cargo run`) without a `.app` bundle:
             // UNUserNotificationCenter requires a bundle identifier, and `osascript`
             // would attribute the notification to Script Editor. Request Dock attention instead.
-            if let Some(mtm) = MainThreadMarker::new() {
-                let app = NSApplication::sharedApplication(mtm);
-                app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
-            }
+            request_dock_attention();
             return;
         };
 
         let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
         let auth_handler = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
             if !granted.as_bool() {
+                // Fall back to waking the main loop so Dock attention can be requested on main thread.
+                waker.wake();
                 return;
             }
             let content = UNMutableNotificationContent::new();
@@ -157,6 +171,11 @@ pub(crate) fn prepare(reopen_requested: Arc<AtomicBool>, waker: cpui::Waker) {
 
     #[cfg(not(target_os = "macos"))]
     let _ = (reopen_requested, waker);
+}
+
+pub(crate) fn activate_app() {
+    #[cfg(target_os = "macos")]
+    macos::activate_app();
 }
 
 pub(crate) fn scan_complete(
