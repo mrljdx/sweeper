@@ -113,6 +113,7 @@ impl SweeperApp {
 
         ui.scroll().fill().p(padding).items_center().children(|ui| {
             ui.column().w_fill().max_w(1040).gap(18).children(|ui| {
+                self.guard_anomaly_banner(ui, pal, lang);
                 // Hero overview card
                 ui.row()
                     .w_fill()
@@ -328,6 +329,10 @@ impl SweeperApp {
                     }
                 });
 
+                if self.active_guard_strip(ui, pal, lang) {
+                    target_tab = Some(Tab::Guard);
+                }
+
                 // Compact Workspace Bar
                 self.workspace_bar(ui, pal, lang, &mut rescan);
             });
@@ -420,9 +425,11 @@ impl SweeperApp {
         let compact = ui.available_width() < 720.;
         let padding = if compact { 20 } else { 28 };
         let mut rescan = false;
+        let mut target_tab: Option<Tab> = None;
 
         ui.scroll().fill().p(padding).items_center().children(|ui| {
             ui.column().w_fill().max_w(1040).gap(18).children(|ui| {
+                self.guard_anomaly_banner(ui, pal, lang);
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -468,6 +475,10 @@ impl SweeperApp {
                             storage_illustration(ui, pal);
                         }
                     });
+
+                if self.active_guard_strip(ui, pal, lang) {
+                    target_tab = Some(Tab::Guard);
+                }
 
                 self.workspace_bar(ui, pal, lang, &mut rescan);
 
@@ -568,6 +579,9 @@ impl SweeperApp {
                 }
             });
 
+        if let Some(tab) = target_tab {
+            self.tab = tab;
+        }
         if rescan {
             self.start_scan(ui);
         }

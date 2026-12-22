@@ -2,6 +2,7 @@ mod activity;
 mod ai;
 mod category;
 mod dev_cache;
+mod guard;
 mod i18n;
 mod prefs;
 mod results;
@@ -36,6 +37,7 @@ enum Tab {
     Global,
     Queue,
     Activity,
+    Guard,
     Settings,
 }
 impl Tab {
@@ -47,6 +49,7 @@ impl Tab {
             Self::Global => lang.t("开发缓存", "Dev Caches"),
             Self::Queue => lang.t("待清理", "Review Queue"),
             Self::Activity => lang.t("操作记录", "Activity"),
+            Self::Guard => lang.t("实时防护", "Real-time Guard"),
             Self::Settings => lang.t("偏好设置", "Preferences"),
         }
     }
@@ -144,7 +147,7 @@ struct SweeperApp {
     failed: HashMap<PathBuf, TrashFailure>,
     detail: Option<(String, String)>,
     gemini_sounds: Vec<crate::gemini_guard::SystemSound>,
-    guard_status: Option<prefs::GuardStatus>,
+    guard: guard::GuardRuntime,
 }
 
 impl SweeperApp {
@@ -554,6 +557,10 @@ impl SweeperApp {
                             (Tab::Activity, Icon::History),
                         ][..],
                     ),
+                    (
+                        lang.t("后台守护", "Background Guard"),
+                        &[(Tab::Guard, Icon::ShieldCheck)][..],
+                    ),
                 ] {
                     ui.column()
                         .w_fill()
@@ -642,12 +649,16 @@ impl SweeperApp {
             }
             return;
         }
+        let guard_badge =
+            (tab == Tab::Guard).then(|| self.guard_sidebar_badge(self.prefs.lang).0);
         let item = ui
             .sidebar_item(&mut self.tab, tab, label)
             .icon(icon)
             .disabled(disabled);
         if tab == Tab::Queue && !self.checked_paths.is_empty() {
             item.badge(self.checked_paths.len());
+        } else if let Some(badge) = guard_badge {
+            item.badge(badge);
         } else if let Some(s) = &self.snapshot
             && tab.category().is_some_and(|c| s.has_category(c))
         {
@@ -690,6 +701,7 @@ impl App for SweeperApp {
             self.notifications_prepared = true;
             crate::notify::prepare(Arc::clone(&self.reopen_requested), app.waker());
         }
+        self.poll_guard();
         let closed = app.windows().is_empty();
         if let Some(summary) = self.poll() && (closed || !self.main_window_focused()) {
             self.announce_scan(summary, !closed, app.waker());
@@ -710,7 +722,11 @@ impl App for SweeperApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let prev_focused = self.window_focused;
         self.window_focused = ui.window_focused();
+        let gained_focus = !prev_focused && self.window_focused;
+        self.poll_guard();
+        self.maybe_probe_guard_on_startup_or_focus(ui, gained_focus);
         if let Some(summary) = self.poll() && !self.window_focused {
             self.announce_scan(summary, true, ui.waker());
         }
@@ -846,6 +862,7 @@ impl App for SweeperApp {
                     Tab::Projects | Tab::Ai | Tab::Global => self.browse_view(ui),
                     Tab::Queue => self.queue(ui),
                     Tab::Activity => self.activity(ui),
+                    Tab::Guard => self.guard_center(ui),
                     Tab::Settings => self.preferences(ui),
                 }
             });
@@ -909,7 +926,6 @@ pub fn run_gui() -> Result<(), cpui::Error> {
     let lang = prefs.lang;
     let auto_scan = prefs.auto_scan_on_launch;
     let root = prefs.resolved_workspace();
-    prefs::reconcile_guards_on_launch(&prefs);
     let mut app = SweeperApp {
         prefs,
         root,

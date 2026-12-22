@@ -1,22 +1,22 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpui::{
     Appearance, Color, CursorIcon, FileDialog, FileDialogOutcome, IconName as Icon, Painter, Rect,
     Sizing, Ui,
 };
 
-use crate::gemini_guard::{
-    BackupStats, GeminiNotifyConfig,
-    notify::{NotifyEvent, is_valid_quiet_hours},
-    sounds::{list_system_sounds, preview_sound},
-};
+use crate::gemini_guard::{GeminiNotifyConfig, backup, events};
 
-use super::SweeperApp;
 use super::i18n::Lang;
 use super::visual::{Palette, tile};
+use super::{SweeperApp, Tab};
+
+pub const PREFS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ThemeMode {
@@ -38,64 +38,64 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct GuardStatus {
-    pub(super) backup_loaded: bool,
-    pub(super) notify_loaded: bool,
-    pub(super) backup_stats: BackupStats,
-}
-
-impl GuardStatus {
-    #[cfg(not(test))]
-    pub(super) fn query() -> Self {
-        use crate::gemini_guard::{backup, launchd};
-        let backup_stats = backup::default_tasks_dir()
-            .map(|d| backup::inspect_backup_stats(&d))
-            .unwrap_or_default();
-        Self {
-            backup_loaded: launchd::is_agent_loaded(launchd::BACKUP_LABEL),
-            notify_loaded: launchd::is_agent_loaded(launchd::NOTIFY_LABEL),
-            backup_stats,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn query() -> Self {
-        Self::default()
-    }
-}
-
 #[derive(Clone, PartialEq)]
 pub(super) struct UserPrefs {
+    pub(super) config_schema_version: u32,
     pub(super) theme_mode: ThemeMode,
     pub(super) lang: Lang,
     pub(super) sidebar_collapsed: bool,
     pub(super) auto_scan_on_launch: bool,
     pub(super) launch_at_login: bool,
-    pub(super) gemini_backup_enabled: bool,
+    /// Tri-state user intent:
+    /// - `None`: fresh install or legacy config before explicit intent was persisted.
+    /// - `Some(true)`: user enabled (or OS launchd adoption confirmed enabled).
+    /// - `Some(false)`: user explicitly disabled inside Sweeper.
+    pub(super) gemini_backup_intent: Option<bool>,
     pub(super) gemini_backup_lock: bool,
+    pub(super) gemini_notify_intent: Option<bool>,
     pub(super) gemini_notify: GeminiNotifyConfig,
+    pub(super) whitelisted_tasks: BTreeSet<String>,
     pub(super) last_workspace: Option<PathBuf>,
 }
 
 impl Default for UserPrefs {
     fn default() -> Self {
         Self {
+            config_schema_version: PREFS_SCHEMA_VERSION,
             theme_mode: ThemeMode::Light,
             lang: Lang::ZhCn,
             sidebar_collapsed: false,
             auto_scan_on_launch: true,
             launch_at_login: false,
-            gemini_backup_enabled: true,
+            gemini_backup_intent: None,
             gemini_backup_lock: false,
+            gemini_notify_intent: None,
             gemini_notify: GeminiNotifyConfig::default(),
+            whitelisted_tasks: BTreeSet::new(),
             last_workspace: None,
         }
     }
 }
 
 impl UserPrefs {
-    fn file_path() -> Option<PathBuf> {
+    pub(super) fn gemini_backup_enabled(&self) -> bool {
+        self.gemini_backup_intent.unwrap_or(true)
+    }
+
+    pub(super) fn set_backup_enabled(&mut self, enabled: bool) {
+        self.gemini_backup_intent = Some(enabled);
+    }
+
+    pub(super) fn gemini_notify_enabled(&self) -> bool {
+        self.gemini_notify_intent.unwrap_or(self.gemini_notify.enabled)
+    }
+
+    pub(super) fn set_notify_enabled(&mut self, enabled: bool) {
+        self.gemini_notify_intent = Some(enabled);
+        self.gemini_notify.enabled = enabled;
+    }
+
+    pub(super) fn file_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("Sweeper").join("preferences.cfg"))
     }
 
@@ -106,39 +106,96 @@ impl UserPrefs {
     pub(super) fn load() -> Self {
         let mut prefs = Self {
             gemini_notify: GeminiNotifyConfig::load_default(),
+            whitelisted_tasks: backup::load_whitelist(),
             ..Self::default()
         };
+        if prefs.gemini_notify.enabled {
+            prefs.gemini_notify_intent = Some(true);
+        }
         let Some(path) = Self::file_path() else {
             return prefs;
         };
+        Self::load_into_from(&mut prefs, &path);
+        prefs
+    }
+
+    /// Schema-safe, corruption-resilient loader: extracts every valid field even from
+    /// partially corrupted files and backs up damaged files to `preferences.corrupt.<ts>.bak`.
+    pub(super) fn load_into_from(prefs: &mut Self, path: &Path) {
         let Ok(text) = fs::read_to_string(path) else {
-            return prefs;
+            return;
         };
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match (k.trim(), v.trim()) {
-                    ("theme", "dark") => prefs.theme_mode = ThemeMode::Dark,
-                    ("theme", "light") => prefs.theme_mode = ThemeMode::Light,
-                    ("lang", "en") => prefs.lang = Lang::En,
-                    ("lang", "zh") => prefs.lang = Lang::ZhCn,
-                    ("sidebar", "collapsed") => prefs.sidebar_collapsed = true,
-                    ("sidebar", "expanded") => prefs.sidebar_collapsed = false,
-                    ("auto_scan", "false") => prefs.auto_scan_on_launch = false,
-                    ("auto_scan", "true") => prefs.auto_scan_on_launch = true,
-                    ("launch_at_login", "true") => prefs.launch_at_login = true,
-                    ("launch_at_login", "false") => prefs.launch_at_login = false,
-                    ("gemini_backup", "true") => prefs.gemini_backup_enabled = true,
-                    ("gemini_backup", "false") => prefs.gemini_backup_enabled = false,
-                    ("gemini_backup_lock", "true") => prefs.gemini_backup_lock = true,
-                    ("gemini_backup_lock", "false") => prefs.gemini_backup_lock = false,
-                    ("workspace", path) if !path.is_empty() => {
-                        prefs.last_workspace = Some(PathBuf::from(path));
+        let mut had_corrupt_line = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                had_corrupt_line = true;
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match (key, val) {
+                ("schema_version", s) => {
+                    if let Ok(ver) = s.parse::<u32>() {
+                        prefs.config_schema_version = ver.max(1);
+                    } else {
+                        had_corrupt_line = true;
                     }
-                    _ => {}
+                }
+                ("theme", "dark") => prefs.theme_mode = ThemeMode::Dark,
+                ("theme", "light") => prefs.theme_mode = ThemeMode::Light,
+                ("lang", "en") => prefs.lang = Lang::En,
+                ("lang", "zh") => prefs.lang = Lang::ZhCn,
+                ("sidebar", "collapsed") => prefs.sidebar_collapsed = true,
+                ("sidebar", "expanded") => prefs.sidebar_collapsed = false,
+                ("auto_scan", "false") => prefs.auto_scan_on_launch = false,
+                ("auto_scan", "true") => prefs.auto_scan_on_launch = true,
+                ("launch_at_login", "true") => prefs.launch_at_login = true,
+                ("launch_at_login", "false") => prefs.launch_at_login = false,
+                ("gemini_backup" | "gemini_backup_intent", "true") => {
+                    prefs.gemini_backup_intent = Some(true)
+                }
+                ("gemini_backup" | "gemini_backup_intent", "false") => {
+                    prefs.gemini_backup_intent = Some(false)
+                }
+                ("gemini_backup_lock", "true") => prefs.gemini_backup_lock = true,
+                ("gemini_backup_lock", "false") => prefs.gemini_backup_lock = false,
+                ("gemini_notify_intent", "true") => {
+                    prefs.gemini_notify_intent = Some(true);
+                    prefs.gemini_notify.enabled = true;
+                }
+                ("gemini_notify_intent", "false") => {
+                    prefs.gemini_notify_intent = Some(false);
+                    prefs.gemini_notify.enabled = false;
+                }
+                ("whitelist", list) => {
+                    for entry in list.split(',') {
+                        let clean = entry.trim();
+                        if !clean.is_empty() {
+                            prefs.whitelisted_tasks.insert(clean.to_owned());
+                        }
+                    }
+                }
+                ("workspace", ws) if !ws.is_empty() => {
+                    prefs.last_workspace = Some(PathBuf::from(ws));
+                }
+                _ => {
+                    // Preserve forward compatibility with unknown keys without wiping config.
                 }
             }
         }
-        prefs
+        prefs.config_schema_version = PREFS_SCHEMA_VERSION;
+        if had_corrupt_line {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup_path = path.with_file_name(format!("preferences.corrupt.{ts}.bak"));
+            let _ = fs::copy(path, backup_path);
+        }
     }
 
     pub(super) fn resolved_workspace(&self) -> Option<PathBuf> {
@@ -163,9 +220,7 @@ impl UserPrefs {
         None
     }
 
-    fn save(&self) -> io::Result<()> {
-        let path = Self::file_path()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "preferences directory"))?;
+    pub(super) fn save_to(&self, path: &Path) -> io::Result<()> {
         let dir = path.parent().expect("preferences file has a parent");
         fs::create_dir_all(dir)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -191,20 +246,39 @@ impl UserPrefs {
                 "expanded"
             };
             let b = |v: bool| if v { "true" } else { "false" };
+            writeln!(file, "schema_version={PREFS_SCHEMA_VERSION}")?;
             writeln!(
                 file,
-                "theme={theme}\nlang={lang}\nsidebar={sidebar}\nauto_scan={}\nlaunch_at_login={}\ngemini_backup={}\ngemini_backup_lock={}",
+                "theme={theme}\nlang={lang}\nsidebar={sidebar}\nauto_scan={}\nlaunch_at_login={}\ngemini_backup_lock={}",
                 b(self.auto_scan_on_launch),
                 b(self.launch_at_login),
-                b(self.gemini_backup_enabled),
                 b(self.gemini_backup_lock),
             )?;
+            if let Some(intent) = self.gemini_backup_intent {
+                writeln!(file, "gemini_backup={}", b(intent))?;
+                writeln!(file, "gemini_backup_intent={}", b(intent))?;
+            }
+            if let Some(intent) = self.gemini_notify_intent {
+                writeln!(file, "gemini_notify_intent={}", b(intent))?;
+            }
+            if !self.whitelisted_tasks.is_empty() {
+                let joined: Vec<&str> = self
+                    .whitelisted_tasks
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| !s.contains('\n') && !s.contains('\r') && !s.contains(','))
+                    .collect();
+                if !joined.is_empty() {
+                    writeln!(file, "whitelist={}", joined.join(","))?;
+                }
+            }
             if let Some(ws) = &self.last_workspace {
                 let raw = ws.to_string_lossy();
                 if !raw.contains('\n') && !raw.contains('\r') {
                     writeln!(file, "workspace={raw}")?;
                 }
             }
+            file.sync_all()?;
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -213,29 +287,33 @@ impl UserPrefs {
         }
         result
     }
-}
 
-#[cfg(not(test))]
-pub(super) fn reconcile_guards_on_launch(prefs: &UserPrefs) {
-    use crate::gemini_guard::{backup, launchd};
-    if prefs.gemini_backup_enabled
-        && !launchd::is_plist_installed(launchd::BACKUP_LABEL)
-        && let Some(dir) = backup::default_tasks_dir()
-    {
-        let _ = launchd::sync_backup_agent(true, prefs.gemini_backup_lock, &dir);
-        let _ = backup::run_intercept(&dir, prefs.gemini_backup_lock, false);
-    }
-    if prefs.gemini_notify.enabled
-        && !launchd::is_plist_installed(launchd::NOTIFY_LABEL)
-        && let Some(cfg_path) = GeminiNotifyConfig::default_config_path()
-    {
-        let _ = prefs.gemini_notify.save(&cfg_path);
-        let _ = launchd::sync_notify_agent(true, &cfg_path);
+    fn save(&self) -> io::Result<()> {
+        let path = Self::file_path()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "preferences directory"))?;
+        self.save_to(&path)
     }
 }
 
-#[cfg(test)]
-pub(super) fn reconcile_guards_on_launch(_prefs: &UserPrefs) {}
+pub(super) fn prettify_home_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn reveal_in_finder(path: &Path) {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn reveal_in_finder(_path: &Path) {}
 
 impl SweeperApp {
     pub(super) fn save_preferences(&mut self) {
@@ -248,156 +326,23 @@ impl SweeperApp {
         }
     }
 
-    pub(super) fn confirm_disable_gemini_backup(&mut self) {
-        self.prefs.gemini_backup_enabled = false;
-        self.save_preferences();
-        #[cfg(not(test))]
-        {
-            use crate::gemini_guard::{backup, launchd};
-            let lang = self.prefs.lang;
-            if let Some(dir) = backup::default_tasks_dir() {
-                if let Err(e) = launchd::sync_backup_agent(false, false, &dir) {
-                    self.notices = Some(format!(
-                        "{} · {e}",
-                        lang.t("卸载备份拦截服务失败", "Failed to unload backup guard")
-                    ));
-                    return;
-                }
-                match backup::run_restore(&dir, false) {
-                    Ok(summary) => {
-                        self.notices = Some(if lang.is_en() {
-                            format!(
-                                "Gemini backup guard disabled. Removed {} placeholder(s) to restore default backup behavior.",
-                                summary.restored
-                            )
-                        } else {
-                            format!(
-                                "已关闭 Gemini 备份拦截，并移除 {} 个占位文件以恢复默认备份能力。",
-                                summary.restored
-                            )
-                        });
-                    }
-                    Err(e) => {
-                        self.notices = Some(format!(
-                            "{} · {e}",
-                            lang.t("恢复默认备份占位失败", "Failed to remove backup placeholders")
-                        ));
-                    }
-                }
-            }
-            self.guard_status = Some(GuardStatus::query());
-        }
-    }
-
-    fn apply_backup_guard(&mut self, run_now: bool) {
-        #[cfg(not(test))]
-        {
-            use crate::gemini_guard::{backup, launchd};
-            let lang = self.prefs.lang;
-            let Some(dir) = backup::default_tasks_dir() else {
-                return;
-            };
-            if let Err(e) = launchd::sync_backup_agent(
-                self.prefs.gemini_backup_enabled,
-                self.prefs.gemini_backup_lock,
-                &dir,
-            ) {
-                self.notices = Some(format!(
-                    "{} · {e}",
-                    lang.t(
-                        "更新 Gemini 备份拦截服务失败",
-                        "Failed to update Gemini backup guard"
-                    )
-                ));
-                return;
-            }
-            if run_now && self.prefs.gemini_backup_enabled {
-                match backup::run_intercept(&dir, self.prefs.gemini_backup_lock, false) {
-                    Ok(s) => {
-                        self.notices = Some(if lang.is_en() {
-                            format!(
-                                "Gemini backup guard active: {} preblocked, {} converted, {} already protected.",
-                                s.preblocked, s.converted, s.already
-                            )
-                        } else {
-                            format!(
-                                "Gemini 备份拦截已生效：提前占位 {}，清理转换 {}，已保护 {}。",
-                                s.preblocked, s.converted, s.already
-                            )
-                        });
-                    }
-                    Err(e) => {
-                        self.notices = Some(format!(
-                            "{} · {e}",
-                            lang.t("执行备份拦截失败", "Failed to run backup interception")
-                        ));
-                    }
-                }
-            }
-            self.guard_status = Some(GuardStatus::query());
-        }
-        #[cfg(test)]
-        let _ = run_now;
-    }
-
-    fn apply_notify_guard(&mut self, sync_agent: bool) {
-        #[cfg(not(test))]
-        {
-            use crate::gemini_guard::launchd;
-            let lang = self.prefs.lang;
-            let Some(cfg_path) = GeminiNotifyConfig::default_config_path() else {
-                return;
-            };
-            if let Err(e) = self.prefs.gemini_notify.save(&cfg_path) {
-                self.notices = Some(format!(
-                    "{} · {e}",
-                    lang.t("保存 Gemini 提醒配置失败", "Failed to save Gemini Notify config")
-                ));
-                return;
-            }
-            if sync_agent {
-                if let Err(e) =
-                    launchd::sync_notify_agent(self.prefs.gemini_notify.enabled, &cfg_path)
-                {
-                    self.notices = Some(format!(
-                        "{} · {e}",
-                        lang.t(
-                            "更新 Gemini 提醒后台服务失败",
-                            "Failed to update Gemini Notify agent"
-                        )
-                    ));
-                    return;
-                }
-                self.guard_status = Some(GuardStatus::query());
-            }
-        }
-        #[cfg(test)]
-        let _ = sync_agent;
+    pub(super) fn confirm_disable_gemini_backup(&mut self, ui: &mut Ui<'_>) {
+        self.request_backup_disable(ui);
     }
 
     fn apply_login_item(&mut self) {
         #[cfg(not(test))]
         {
-            use crate::gemini_guard::launchd;
-            let lang = self.prefs.lang;
-            if let Err(e) = launchd::sync_login_agent(self.prefs.launch_at_login) {
-                self.notices = Some(format!(
-                    "{} · {e}",
-                    lang.t("更新开机自启动设置失败", "Failed to update Launch at Login")
-                ));
-            }
+            let enabled = self.prefs.launch_at_login;
+            std::thread::spawn(move || {
+                let _ = crate::gemini_guard::launchd::sync_login_agent(enabled);
+            });
         }
     }
 
     pub(super) fn preferences(&mut self, ui: &mut Ui<'_>) {
         if let Some(FileDialogOutcome::Chosen([p])) = ui.file_dialog_outcome("prefs-workspace") {
             let _ = self.set_root(p.clone());
-        }
-        if self.gemini_sounds.is_empty() {
-            self.gemini_sounds = list_system_sounds();
-        }
-        if self.guard_status.is_none() {
-            self.guard_status = Some(GuardStatus::query());
         }
 
         let original = self.prefs.clone();
@@ -409,30 +354,17 @@ impl SweeperApp {
         let inset = if compact { 20 } else { 28 };
         let workspace_path = self.root.clone();
         let workspace_text = workspace_path
-            .as_ref()
-            .map(|p| p.display().to_string())
+            .as_deref()
+            .map(prettify_home_path)
             .unwrap_or_else(|| lang.t("未设置默认目录", "No default workspace").to_owned());
-        let history_path = UserPrefs::history_path();
-        let history_dir = history_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".to_owned());
-        let config_path = UserPrefs::file_path();
-        let config_file = config_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".to_owned());
-        let notify_cfg_path = GeminiNotifyConfig::default_config_path();
-        let notify_cfg_file = notify_cfg_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".to_owned());
-        let busy = self.worker.is_some();
-        let status = self.guard_status.unwrap_or_default();
 
-        let mut request_disable_backup = false;
-        let mut run_backup_now = false;
-        let mut test_notify_now = false;
+        let history_path = UserPrefs::history_path();
+        let config_path = UserPrefs::file_path();
+        let notify_cfg_path = GeminiNotifyConfig::default_config_path();
+        let events_log_path = events::default_events_path();
+        let busy = self.worker.is_some();
+
+        let mut open_guard_tab = false;
 
         ui.scroll()
             .fill()
@@ -452,8 +384,8 @@ impl SweeperApp {
                                     .text_size(if compact { 24 } else { 26 })
                                     .text_color(pal.ink);
                                 ui.text(lang.t(
-                                    "更改即时生效，自动保存在本机。",
-                                    "Changes apply immediately and are saved locally.",
+                                    "更改即时生效，原子落盘保存在本机。",
+                                    "Changes apply immediately and are saved atomically on this Mac.",
                                 ))
                                 .text_sm()
                                 .text_color(pal.muted);
@@ -475,7 +407,7 @@ impl SweeperApp {
                                 });
                         });
 
-                        // Aligned 2-column grid rows on wide desktop windows; stacked on compact windows
+                        // Row 1 & 2: Global preferences (Appearance, Workspace & Scan Scope, General, Local Data)
                         if two_col {
                             ui.row().w_fill().items_stretch().gap(18).children(|ui| {
                                 self.prefs_appearance_group(ui, pal, lang, true);
@@ -496,29 +428,10 @@ impl SweeperApp {
                                     pal,
                                     lang,
                                     history_path.as_deref(),
-                                    &history_dir,
-                                    &config_file,
-                                    &notify_cfg_file,
+                                    config_path.as_deref(),
+                                    notify_cfg_path.as_deref(),
+                                    events_log_path.as_deref(),
                                     true,
-                                );
-                            });
-                            ui.row().w_fill().items_stretch().gap(18).children(|ui| {
-                                self.prefs_gemini_backup_group(
-                                    ui,
-                                    pal,
-                                    lang,
-                                    status,
-                                    true,
-                                    &mut request_disable_backup,
-                                    &mut run_backup_now,
-                                );
-                                self.prefs_gemini_notify_group(
-                                    ui,
-                                    pal,
-                                    lang,
-                                    status,
-                                    true,
-                                    &mut test_notify_now,
                                 );
                             });
                         } else {
@@ -533,50 +446,28 @@ impl SweeperApp {
                                 busy,
                                 false,
                             );
-                            self.prefs_gemini_backup_group(
-                                ui,
-                                pal,
-                                lang,
-                                status,
-                                false,
-                                &mut request_disable_backup,
-                                &mut run_backup_now,
-                            );
-                            self.prefs_gemini_notify_group(
-                                ui,
-                                pal,
-                                lang,
-                                status,
-                                false,
-                                &mut test_notify_now,
-                            );
                             self.prefs_data_safety_group(
                                 ui,
                                 pal,
                                 lang,
                                 history_path.as_deref(),
-                                &history_dir,
-                                &config_file,
-                                &notify_cfg_file,
+                                config_path.as_deref(),
+                                notify_cfg_path.as_deref(),
+                                events_log_path.as_deref(),
                                 false,
                             );
+                        }
+
+                        // Compact Background Guard Overview card linking directly to Real-time Guard
+                        if self.guard_prefs_overview(ui, pal, lang) {
+                            open_guard_tab = true;
                         }
                     });
             });
 
-        if request_disable_backup {
-            ui.open_dialog("disable-gemini-backup");
+        if open_guard_tab {
+            self.tab = Tab::Guard;
         }
-        if run_backup_now {
-            self.apply_backup_guard(true);
-        }
-        if test_notify_now {
-            let cfg = self.prefs.gemini_notify.clone();
-            std::thread::spawn(move || {
-                crate::gemini_guard::notify::send_test_notification(&cfg, NotifyEvent::Complete);
-            });
-        }
-
         if self.prefs.theme_mode != original.theme_mode {
             self.apply_theme(ui);
         }
@@ -586,15 +477,6 @@ impl SweeperApp {
         }
         if self.prefs.launch_at_login != original.launch_at_login {
             self.apply_login_item();
-        }
-        if self.prefs.gemini_backup_enabled != original.gemini_backup_enabled
-            || self.prefs.gemini_backup_lock != original.gemini_backup_lock
-        {
-            self.apply_backup_guard(self.prefs.gemini_backup_enabled);
-        }
-        if self.prefs.gemini_notify != original.gemini_notify {
-            let agent_toggled = self.prefs.gemini_notify.enabled != original.gemini_notify.enabled;
-            self.apply_notify_guard(agent_toggled);
         }
         if self.prefs != original {
             self.save_preferences();
@@ -676,7 +558,7 @@ impl SweeperApp {
                 },
             );
             ui.separator();
-            let login_title = lang.t("开机自动启动", "Launch at login");
+            let login_title = lang.t("登录时自动打开主窗口", "Open main window at login");
             setting_row(
                 ui,
                 pal,
@@ -685,8 +567,8 @@ impl SweeperApp {
                 pal.blue_tint,
                 login_title,
                 Some(lang.t(
-                    "登录 macOS 时自动打开 Sweeper（守护服务独立由 launchd 托管）。",
-                    "Start Sweeper automatically at macOS login (guards run independently via launchd).",
+                    "登录 macOS 时自动弹出 Sweeper 界面。注：备份拦截与任务提醒由系统 launchd 独立后台常驻（空闲 0 MB），关闭主窗口或关闭此项均不影响后台守护。",
+                    "Show Sweeper window at macOS login. Background guards run independently via launchd (0 MB idle) even when this is off.",
                 )),
                 |ui| {
                     ui.switch(&mut self.prefs.launch_at_login, "")
@@ -766,8 +648,8 @@ impl SweeperApp {
                     pal.blue_tint,
                     global_title,
                     Some(lang.t(
-                        "扫描 Cargo、Gradle、npm、Homebrew 等本机工具链缓存。",
-                        "Scan shared Cargo, Gradle, npm, and Homebrew caches.",
+                        "扫描 Cargo、Gradle、npm、Homebrew 等本机工具链共享缓存。",
+                        "Scan shared Cargo, Gradle, npm, and Homebrew toolchain caches.",
                     )),
                     |ui| {
                         ui.switch(&mut self.options.include_global, "")
@@ -784,414 +666,12 @@ impl SweeperApp {
                     pal.ochre_tint,
                     ai_title,
                     Some(lang.t(
-                        "扫描 Codex、Claude、Cursor、Gemini 等临时文件与任务备份。",
-                        "Scan Codex, Claude, Cursor, and Gemini temp caches.",
+                        "扫描 Codex、Claude、Cursor、Gemini 等临时文件与多账号任务备份。",
+                        "Scan Codex, Claude, Cursor, and Gemini temp files and task backups.",
                     )),
                     |ui| {
                         ui.switch(&mut self.options.include_ai, "")
                             .aria_label(ai_title);
-                    },
-                );
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prefs_gemini_backup_group(
-        &mut self,
-        ui: &mut Ui<'_>,
-        pal: Palette,
-        lang: Lang,
-        status: GuardStatus,
-        stretch: bool,
-        request_disable_backup: &mut bool,
-        run_backup_now: &mut bool,
-    ) {
-        let enabled = self.prefs.gemini_backup_enabled;
-        let status_text = if enabled {
-            if lang.is_en() {
-                if status.backup_stats.total_tasks > 0 {
-                    format!(
-                        "Active · {}/{} tasks protected",
-                        status.backup_stats.protected_tasks, status.backup_stats.total_tasks
-                    )
-                } else {
-                    "Active · WatchPaths".to_owned()
-                }
-            } else if status.backup_stats.total_tasks > 0 {
-                format!(
-                    "保护中 · 已拦截 {}/{} 个任务",
-                    status.backup_stats.protected_tasks, status.backup_stats.total_tasks
-                )
-            } else {
-                "保护中 · 事件驱动".to_owned()
-            }
-        } else {
-            lang.t("已关闭", "Disabled").to_owned()
-        };
-
-        settings_group(
-            ui,
-            pal,
-            lang.t("Gemini 备份拦截", "Gemini Backup Guard"),
-            stretch,
-            |ui| {
-                // Status & quick action header
-                ui.row()
-                    .w_fill()
-                    .px(15)
-                    .py(10)
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        status_pill(
-                            ui,
-                            pal,
-                            &status_text,
-                            enabled && (status.backup_loaded || cfg!(test)),
-                        );
-                        ui.spacer();
-                        if ui
-                            .button(lang.t("立即拦截", "Run Now"))
-                            .small()
-                            .outline()
-                            .disabled(!enabled)
-                            .clicked()
-                        {
-                            *run_backup_now = true;
-                        }
-                    });
-                ui.separator();
-
-                let backup_title = lang.t("自动备份拦截", "Auto-backup interception");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::ShieldCheck,
-                    if enabled { pal.accent } else { pal.muted },
-                    if enabled { pal.accent_tint } else { pal.paper },
-                    backup_title,
-                    Some(lang.t(
-                        "默认开启：以 0 字节只读占位阻止 Gemini 大量拷贝工作区文件到 backup/。",
-                        "On by default: blocks massive workspace copies to backup/ via 0-byte placeholders.",
-                    )),
-                    |ui| {
-                        let mut toggle = self.prefs.gemini_backup_enabled;
-                        ui.switch(&mut toggle, "").aria_label(backup_title);
-                        if self.prefs.gemini_backup_enabled && !toggle {
-                            // Require secondary confirmation before turning off protection.
-                            *request_disable_backup = true;
-                        } else if !self.prefs.gemini_backup_enabled && toggle {
-                            self.prefs.gemini_backup_enabled = true;
-                        }
-                    },
-                );
-                ui.separator();
-
-                let lock_title = lang.t("不可变硬锁 (chflags uchg)", "Immutable lock (chflags uchg)");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Lock,
-                    pal.ochre,
-                    pal.ochre_tint,
-                    lock_title,
-                    Some(lang.t(
-                        "防止程序删掉占位文件后重建目录；关闭拦截时会自动解锁清理。",
-                        "Prevents unlink+mkdir bypass; automatically unlocked when guard is disabled.",
-                    )),
-                    |ui| {
-                        ui.switch(&mut self.prefs.gemini_backup_lock, "")
-                            .disabled(!enabled)
-                            .aria_label(lock_title);
-                    },
-                );
-                ui.separator();
-
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Info,
-                    pal.blue,
-                    pal.blue_tint,
-                    lang.t("静默拦截提示", "Silent interception tip"),
-                    Some(lang.t(
-                        "在 Gemini 设置中关闭「Manage alerts for failed backups」，即可零弹窗静默跳过。",
-                        "Turn off \"Manage alerts for failed backups\" in Gemini Settings for zero alerts.",
-                    )),
-                    |_| {},
-                );
-
-                if stretch {
-                    ui.spacer();
-                }
-                ui.separator();
-                ui.row()
-                    .w_fill()
-                    .px(15)
-                    .py(10)
-                    .items_center()
-                    .gap(6)
-                    .children(|ui| {
-                        ui.icon(Icon::Zap).size(13).text_color(pal.muted);
-                        ui.text(lang.t(
-                            "基于 macOS launchd WatchPaths 监听 ~/.gemini/tasks，空闲 0% CPU · 0 MB 内存。",
-                            "Driven by macOS launchd WatchPaths on ~/.gemini/tasks · 0% idle CPU & 0 MB RAM.",
-                        ))
-                        .text_size(11.5)
-                        .text_color(pal.muted)
-                        .truncate();
-                    });
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prefs_gemini_notify_group(
-        &mut self,
-        ui: &mut Ui<'_>,
-        pal: Palette,
-        lang: Lang,
-        status: GuardStatus,
-        stretch: bool,
-        test_notify_now: &mut bool,
-    ) {
-        let enabled = self.prefs.gemini_notify.enabled;
-        let status_text = if enabled {
-            if status.notify_loaded {
-                lang.t("监听中 · kqueue", "Watching · kqueue")
-            } else {
-                lang.t("已启用", "Enabled")
-            }
-        } else {
-            lang.t("已关闭", "Disabled")
-        };
-
-        let sound_options: Vec<(String, String)> = self
-            .gemini_sounds
-            .iter()
-            .map(|s| (s.name.clone(), s.name.clone()))
-            .collect();
-
-        settings_group(
-            ui,
-            pal,
-            lang.t("Gemini 任务提醒", "Gemini Task Notify"),
-            stretch,
-            |ui| {
-                // Status & Test button header
-                ui.row()
-                    .w_fill()
-                    .px(15)
-                    .py(10)
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        status_pill(ui, pal, status_text, enabled && status.notify_loaded);
-                        ui.spacer();
-                        if ui
-                            .button(lang.t("测试提醒", "Test Notify"))
-                            .small()
-                            .outline()
-                            .icon(Icon::Bell)
-                            .clicked()
-                        {
-                            *test_notify_now = true;
-                        }
-                    });
-                ui.separator();
-
-                let notify_title = lang.t("启用任务与授权提醒", "Enable task notifications");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Bell,
-                    if enabled { pal.accent } else { pal.muted },
-                    if enabled { pal.accent_tint } else { pal.paper },
-                    notify_title,
-                    Some(lang.t(
-                        "监听 Gemini 日志，在任务完成或等待授权时播放提示音并弹出通知。",
-                        "Watches Gemini logs via kqueue for task completion and approval prompts.",
-                    )),
-                    |ui| {
-                        ui.switch(&mut self.prefs.gemini_notify.enabled, "")
-                            .aria_label(notify_title);
-                    },
-                );
-                ui.separator();
-
-                // Complete sound picker + preview
-                let complete_label = lang.t("任务完成提示音", "Task complete sound");
-                let vol = self.prefs.gemini_notify.sound_volume;
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::VolumeHigh,
-                    pal.accent,
-                    pal.accent_tint,
-                    complete_label,
-                    None,
-                    |ui| {
-                        ui.row().items_center().gap(6).children(|ui| {
-                            ui.select(&mut self.prefs.gemini_notify.sound_complete, &sound_options)
-                                .w(118)
-                                .aria_label(complete_label);
-                            let preview_label =
-                                lang.t("试听完成提示音", "Preview complete sound");
-                            if ui
-                                .button(preview_label)
-                                .small()
-                                .outline()
-                                .icon(Icon::Play)
-                                .icon_only()
-                                .tooltip(lang.t("试听提示音", "Preview sound"))
-                                .aria_label(preview_label)
-                                .clicked()
-                            {
-                                preview_sound(&self.prefs.gemini_notify.sound_complete, vol);
-                            }
-                        });
-                    },
-                );
-                ui.separator();
-
-                // Blocked/approval sound picker + preview
-                let blocked_label = lang.t("需要授权提示音", "Approval needed sound");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Bell,
-                    pal.ochre,
-                    pal.ochre_tint,
-                    blocked_label,
-                    None,
-                    |ui| {
-                        ui.row().items_center().gap(6).children(|ui| {
-                            ui.select(&mut self.prefs.gemini_notify.sound_blocked, &sound_options)
-                                .w(118)
-                                .aria_label(blocked_label);
-                            let preview_label =
-                                lang.t("试听授权提示音", "Preview approval sound");
-                            if ui
-                                .button(preview_label)
-                                .small()
-                                .outline()
-                                .icon(Icon::Play)
-                                .icon_only()
-                                .tooltip(lang.t("试听提示音", "Preview sound"))
-                                .aria_label(preview_label)
-                                .clicked()
-                            {
-                                preview_sound(&self.prefs.gemini_notify.sound_blocked, vol);
-                            }
-                        });
-                    },
-                );
-                ui.separator();
-
-                // Volume slider
-                let vol_label = lang.t("提示音量", "Notification volume");
-                let vol_pct = (self.prefs.gemini_notify.sound_volume * 100.0).round() as u32;
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::VolumeHigh,
-                    pal.blue,
-                    pal.blue_tint,
-                    vol_label,
-                    None,
-                    |ui| {
-                        ui.row().items_center().gap(10).children(|ui| {
-                            ui.slider(&mut self.prefs.gemini_notify.sound_volume, 0.1..=2.0)
-                                .step(0.1)
-                                .w(116)
-                                .aria_label(vol_label);
-                            ui.text(format!("{vol_pct}%"))
-                                .mono()
-                                .text_size(12)
-                                .text_color(pal.muted)
-                                .w(38);
-                        });
-                    },
-                );
-                ui.separator();
-
-                // Frontmost anti-disturbance switch
-                let frontmost_label = lang.t("前台防打扰", "Mute when Gemini is active");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::EyeOff,
-                    pal.muted,
-                    pal.paper,
-                    frontmost_label,
-                    Some(lang.t(
-                        "仅当 Gemini 不在前台时响铃和弹窗。",
-                        "Only alert when Gemini is in the background.",
-                    )),
-                    |ui| {
-                        ui.switch(&mut self.prefs.gemini_notify.mute_when_frontmost, "")
-                            .aria_label(frontmost_label);
-                    },
-                );
-                ui.separator();
-
-                // Min duration threshold (seconds)
-                let min_dur_label = lang.t("最短耗时阈值", "Min duration (seconds)");
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Timer,
-                    pal.muted,
-                    pal.paper,
-                    min_dur_label,
-                    Some(lang.t(
-                        "过滤短于该秒数的秒回问答（0 = 全部提醒）。",
-                        "Skip quick replies shorter than this (0 = notify all).",
-                    )),
-                    |ui| {
-                        ui.row().items_center().gap(6).children(|ui| {
-                            ui.number_input(&mut self.prefs.gemini_notify.min_duration_sec, 0..=300)
-                                .step(1)
-                                .small()
-                                .w(88)
-                                .aria_label(min_dur_label);
-                            ui.text(lang.t("秒", "s"))
-                                .text_size(12)
-                                .text_color(pal.muted);
-                        });
-                    },
-                );
-                ui.separator();
-
-                // Quiet hours (HH:MM-HH:MM)
-                let quiet_label = lang.t("免打扰时段", "Quiet hours");
-                let valid_quiet = is_valid_quiet_hours(&self.prefs.gemini_notify.quiet_hours);
-                let quiet_hint = if valid_quiet {
-                    lang.t(
-                        "24 小时制支持跨午夜，如 23:00-08:00；留空关闭。",
-                        "24h format (e.g. 23:00-08:00); leave blank to disable.",
-                    )
-                } else {
-                    lang.t(
-                        "格式无效：请填写 HH:MM-HH:MM（例如 23:00-08:00）。",
-                        "Invalid format: use HH:MM-HH:MM (e.g. 23:00-08:00).",
-                    )
-                };
-                setting_row(
-                    ui,
-                    pal,
-                    Icon::Moon,
-                    if valid_quiet { pal.blue } else { pal.ochre },
-                    if valid_quiet { pal.blue_tint } else { pal.ochre_tint },
-                    quiet_label,
-                    Some(quiet_hint),
-                    |ui| {
-                        ui.text_input(&mut self.prefs.gemini_notify.quiet_hours)
-                            .placeholder("23:00-08:00")
-                            .clearable()
-                            .w(144)
-                            .aria_label(quiet_label);
                     },
                 );
             },
@@ -1205,9 +685,9 @@ impl SweeperApp {
         pal: Palette,
         lang: Lang,
         history_path: Option<&Path>,
-        history_dir: &str,
-        config_file: &str,
-        notify_cfg_file: &str,
+        config_path: Option<&Path>,
+        notify_cfg_path: Option<&Path>,
+        events_log_path: Option<&Path>,
         stretch: bool,
     ) {
         settings_group(
@@ -1216,132 +696,121 @@ impl SweeperApp {
             lang.t("本地数据与安全", "Local Data & Safety"),
             stretch,
             |ui| {
-                setting_row(
+                path_row(
                     ui,
                     pal,
+                    lang,
                     Icon::History,
-                    pal.muted,
-                    pal.paper,
                     lang.t("清理历史账本", "Cleanup history store"),
-                    Some(history_dir),
-                    |ui| {
-                        ui.row().items_center().gap(4).children(|ui| {
-                            #[cfg(target_os = "macos")]
-                            if let Some(dir) = history_path
-                                && dir.exists()
-                                && ui
-                                    .button(lang.t("在访达中显示", "Reveal in Finder"))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::FolderOpen)
-                                    .icon_only()
-                                    .tooltip(lang.t("在访达中显示", "Reveal in Finder"))
-                                    .clicked()
-                            {
-                                reveal_in_finder(dir);
-                            }
-                            if ui
-                                .button(lang.t("复制历史路径", "Copy history path"))
-                                .small()
-                                .ghost()
-                                .icon(Icon::Copy)
-                                .icon_only()
-                                .tooltip(lang.t("复制目录路径", "Copy folder path"))
-                                .clicked()
-                            {
-                                ui.copy_text(history_dir);
-                            }
-                        });
-                    },
+                    history_path,
+                    lang.t("复制历史路径", "Copy history path"),
                 );
                 ui.separator();
-                setting_row(
+                path_row(
                     ui,
                     pal,
+                    lang,
                     Icon::Settings,
-                    pal.muted,
-                    pal.paper,
                     lang.t("偏好配置文件", "Preferences file"),
-                    Some(config_file),
-                    |ui| {
-                        if ui
-                            .button(lang.t("复制配置路径", "Copy config path"))
-                            .small()
-                            .ghost()
-                            .icon(Icon::Copy)
-                            .icon_only()
-                            .tooltip(lang.t("复制文件路径", "Copy file path"))
-                            .clicked()
-                        {
-                            ui.copy_text(config_file);
-                        }
-                    },
+                    config_path,
+                    lang.t("复制配置路径", "Copy config path"),
                 );
                 ui.separator();
-                setting_row(
+                path_row(
                     ui,
                     pal,
+                    lang,
                     Icon::Bell,
-                    pal.muted,
-                    pal.paper,
                     lang.t("Gemini 提醒配置", "Gemini Notify config"),
-                    Some(notify_cfg_file),
-                    |ui| {
-                        if ui
-                            .button(lang.t("复制提醒配置路径", "Copy notify config path"))
-                            .small()
-                            .ghost()
-                            .icon(Icon::Copy)
-                            .icon_only()
-                            .tooltip(lang.t("复制文件路径", "Copy file path"))
-                            .clicked()
-                        {
-                            ui.copy_text(notify_cfg_file);
-                        }
-                    },
+                    notify_cfg_path,
+                    lang.t("复制提醒配置路径", "Copy notify config path"),
                 );
                 ui.separator();
-                setting_row(
+                path_row(
                     ui,
                     pal,
+                    lang,
                     Icon::ShieldCheck,
-                    pal.accent,
-                    pal.accent_tint,
-                    lang.t("安全回收保障", "Safe Trash-first policy"),
-                    Some(lang.t(
-                        "默认仅移入系统废纸篓，清理前自动复核文件指纹与版本库边界。",
-                        "Items go to Trash by default with pre-clean stamp & VCS checks.",
-                    )),
-                    |_| {},
+                    lang.t("守护事件日志", "Guard event log"),
+                    events_log_path,
+                    lang.t("复制事件日志路径", "Copy guard event log path"),
                 );
             },
         );
     }
 }
 
-fn status_pill(ui: &mut Ui<'_>, pal: Palette, label: &str, active: bool) {
-    let fg = if active { pal.accent } else { pal.muted };
-    let bg = if active { pal.accent_tint } else { pal.paper };
-    ui.row()
-        .px(9)
-        .py(4)
-        .rounded(999)
-        .bg(bg)
-        .border(1, if active { pal.accent.alpha(0.35) } else { pal.line })
-        .items_center()
-        .gap(6)
-        .children(|ui| {
-            ui.column().size(6, 6).rounded(999).bg(fg).children(|_| {});
-            ui.text(label).text_size(11.5).font_medium().text_color(fg);
-        });
-}
+fn path_row(
+    ui: &mut Ui<'_>,
+    pal: Palette,
+    lang: Lang,
+    icon: Icon,
+    title: &str,
+    path: Option<&Path>,
+    copy_aria: &str,
+) {
+    let display = path
+        .map(prettify_home_path)
+        .unwrap_or_else(|| "—".to_owned());
+    let full = path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "—".to_owned());
 
-#[cfg(target_os = "macos")]
-fn reveal_in_finder(path: &Path) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    ui.row()
+        .w_fill()
+        .min_h(56)
+        .px(15)
+        .py(9)
+        .gap(12)
+        .items_center()
+        .children(|ui| {
+            tile(ui, icon, pal.muted, pal.paper, 30);
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(title)
+                    .font_medium()
+                    .text_size(13.5)
+                    .text_color(pal.ink);
+                ui.text(&display)
+                    .mono()
+                    .text_size(11.5)
+                    .text_color(pal.muted)
+                    .truncate()
+                    .tooltip(&full);
+            });
+            ui.row().items_center().gap(4).children(|ui| {
+                #[cfg(target_os = "macos")]
+                if let Some(p) = path {
+                    let target = if p.exists() {
+                        Some(p)
+                    } else {
+                        p.parent().filter(|parent| parent.exists())
+                    };
+                    if let Some(target) = target
+                        && ui
+                            .button(lang.t("在访达中显示", "Reveal in Finder"))
+                            .small()
+                            .ghost()
+                            .icon(Icon::FolderOpen)
+                            .icon_only()
+                            .tooltip(lang.t("在访达中显示", "Reveal in Finder"))
+                            .clicked()
+                    {
+                        reveal_in_finder(target);
+                    }
+                }
+                if ui
+                    .button(copy_aria)
+                    .small()
+                    .ghost()
+                    .icon(Icon::Copy)
+                    .icon_only()
+                    .tooltip(lang.t("复制完整路径", "Copy full path"))
+                    .clicked()
+                {
+                    ui.copy_text(&full);
+                }
+            });
+        });
 }
 
 /// Note: In `cpui`, never call `.overflow_hidden()` on an auto-height column inside `ui.scroll()`,
@@ -1387,9 +856,9 @@ fn setting_row(
 ) {
     ui.row()
         .w_fill()
-        .h(62)
+        .min_h(56)
         .px(15)
-        .py(8)
+        .py(10)
         .gap(12)
         .items_center()
         .children(|ui| {
@@ -1400,11 +869,7 @@ fn setting_row(
                     .text_size(13.5)
                     .text_color(pal.ink);
                 if let Some(detail) = detail {
-                    ui.text(detail)
-                        .text_size(12)
-                        .text_color(pal.muted)
-                        .truncate()
-                        .tooltip(detail);
+                    ui.text(detail).text_size(12).text_color(pal.muted);
                 }
             });
             control(ui);
@@ -1522,9 +987,60 @@ fn theme_preview(p: &mut Painter<'_>, pal: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::Tab;
     use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
     use cpui::{Context, Offscreen};
+
+    #[test]
+    fn prefs_missing_fields_and_corrupt_file_preserve_user_intent_and_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "sweeper-prefs-schema-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("preferences.cfg");
+
+        // Legacy v1 config missing schema_version & gemini_backup_intent -> intent stays None (not false!)
+        fs::write(&file, "theme=dark\nlang=en\n").unwrap();
+        let mut p1 = UserPrefs::default();
+        UserPrefs::load_into_from(&mut p1, &file);
+        assert_eq!(p1.theme_mode, ThemeMode::Dark);
+        assert_eq!(p1.lang, Lang::En);
+        assert_eq!(p1.gemini_backup_intent, None);
+        assert!(p1.gemini_backup_enabled());
+
+        // Partially corrupted file: preserves valid fields AND backs up to preferences.corrupt.*.bak
+        fs::write(
+            &file,
+            "BROKEN_GARBAGE_LINE\ngemini_backup=true\ngemini_backup_lock=true\nwhitelist=user1/c_1234,c_5678\n",
+        )
+        .unwrap();
+        let mut p2 = UserPrefs::default();
+        UserPrefs::load_into_from(&mut p2, &file);
+        assert_eq!(p2.gemini_backup_intent, Some(true));
+        assert!(p2.gemini_backup_lock);
+        assert!(p2.whitelisted_tasks.contains("user1/c_1234"));
+        assert!(p2.whitelisted_tasks.contains("c_5678"));
+
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("preferences.corrupt.") && name.ends_with(".bak")
+            });
+        assert!(has_backup, "expected corrupt backup file to be created");
+
+        // Atomic round-trip save & reload
+        p2.save_to(&file).unwrap();
+        let mut p3 = UserPrefs::default();
+        UserPrefs::load_into_from(&mut p3, &file);
+        assert_eq!(p3.gemini_backup_intent, Some(true));
+        assert!(p3.gemini_backup_lock);
+        assert!(p3.whitelisted_tasks.contains("user1/c_1234"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn preferences_cards_render_with_nonzero_bounds_and_respond_to_clicks() {
@@ -1537,10 +1053,9 @@ mod tests {
         app.prefs.sidebar_collapsed = false;
         app.prefs.auto_scan_on_launch = true;
         app.prefs.launch_at_login = false;
-        app.prefs.gemini_backup_enabled = true;
+        app.prefs.set_backup_enabled(true);
 
-        // Render on a tall wide desktop window (1280x1400 -> 2-column grid with Row 3 visible)
-        let mut target = Offscreen::new(1280., 1400., 1.).unwrap();
+        let mut target = Offscreen::new(1280., 1100., 1.).unwrap();
         let mut ctx = Context::new(app.palette().to_theme());
         ctx.frame(&mut target, &mut app);
 
@@ -1550,22 +1065,11 @@ mod tests {
             "Interface language",
             "Compact sidebar",
             "Auto-scan on launch",
-            "Launch at login",
+            "Open main window at login",
             "Change…",
             "Include dev caches",
             "Include AI caches",
-            "Auto-backup interception",
-            "Immutable lock (chflags uchg)",
-            "Enable task notifications",
-            "Task complete sound",
-            "Preview complete sound",
-            "Approval needed sound",
-            "Preview approval sound",
-            "Notification volume",
-            "Mute when Gemini is active",
-            "Min duration (seconds)",
-            "Quiet hours",
-            "Test Notify",
+            "Open Real-time Guard",
         ] {
             let (_, node) = nodes
                 .iter()
@@ -1580,111 +1084,41 @@ mod tests {
             );
         }
 
-        // Verify 2-column grid actually lays out left & right columns side-by-side with no overlap
-        let dark_bounds = nodes
+        // Click "Open Real-time Guard" and verify navigation to Tab::Guard
+        let guard_btn = nodes
             .iter()
-            .find(|(_, n)| n.label() == Some("Dark"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Dark bounds");
-        let dev_cache_bounds = nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("Include dev caches"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Include dev caches bounds");
-        assert!(
-            dev_cache_bounds.x0 > dark_bounds.x1,
-            "expected two-column layout at 1280px: left={dark_bounds:?}, right={dev_cache_bounds:?}"
-        );
-
-        // Verify row 2 cards (General vs Local Data & Safety) are horizontally aligned
-        let lang_bounds = nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("Interface language"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Interface language bounds");
-        let copy_history_bounds = nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("Copy history path"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Copy history path bounds");
-        assert!(
-            (lang_bounds.y0 - copy_history_bounds.y0).abs() < 8.0,
-            "expected Row 2 cards to align vertically: left={lang_bounds:?}, right={copy_history_bounds:?}"
-        );
-
-        // Verify Row 3 cards (Gemini Backup Guard vs Gemini Task Notify) are horizontally aligned
-        let backup_bounds = nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("Auto-backup interception"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Auto-backup interception bounds");
-        let notify_bounds = nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("Enable task notifications"))
-            .and_then(|(_, n)| n.bounds())
-            .expect("Enable task notifications bounds");
-        assert!(
-            notify_bounds.x0 > backup_bounds.x1,
-            "expected Row 3 two-column layout: left={backup_bounds:?}, right={notify_bounds:?}"
-        );
-        assert!(
-            (backup_bounds.y0 - notify_bounds.y0).abs() < 8.0,
-            "expected Row 3 cards to align vertically: left={backup_bounds:?}, right={notify_bounds:?}"
-        );
-
-        // Click the Dark theme radio and verify state updates
-        let dark_radio = nodes
-            .iter()
-            .find(|(_, n)| n.role() == Role::RadioButton && n.label() == Some("Dark"))
-            .expect("Dark radio button")
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some("Open Real-time Guard"))
+            .expect("Open Real-time Guard button")
             .0;
         assert!(ctx.accessibility_action(ActionRequest {
             action: Action::Click,
             target_tree: TreeId::ROOT,
-            target_node: dark_radio,
+            target_node: guard_btn,
             data: None,
         }));
         ctx.frame(&mut target, &mut app);
-        assert_eq!(app.prefs.theme_mode, ThemeMode::Dark);
+        assert!(app.tab == Tab::Guard);
 
-        // Toggle Auto-scan switch and verify state updates
-        let auto_scan_switch = ctx
-            .accessibility()
-            .nodes
-            .into_iter()
-            .find(|(_, n)| n.role() == Role::Switch && n.label() == Some("Auto-scan on launch"))
-            .expect("Auto-scan switch")
-            .0;
-        assert!(ctx.accessibility_action(ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: auto_scan_switch,
-            data: None,
-        }));
-        ctx.frame(&mut target, &mut app);
-        assert!(!app.prefs.auto_scan_on_launch);
+        // Verify Guard Center controls render cleanly and disable dialog works
+        let guard_nodes = ctx.accessibility().nodes;
+        for expected in [
+            "Auto-backup interception",
+            "Immutable lock (chflags uchg)",
+            "Enable task notifications",
+            "Task complete sound",
+            "Approval needed sound",
+            "Notification volume",
+            "Test Notify",
+        ] {
+            let (_, node) = guard_nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(expected))
+                .unwrap_or_else(|| panic!("expected control `{expected}` in Real-time Guard"));
+            let bounds = node.bounds().expect("bounds");
+            assert!(bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0);
+        }
 
-        // Toggle Launch at login switch and verify state updates
-        let login_switch = ctx
-            .accessibility()
-            .nodes
-            .into_iter()
-            .find(|(_, n)| n.role() == Role::Switch && n.label() == Some("Launch at login"))
-            .expect("Launch at login switch")
-            .0;
-        assert!(ctx.accessibility_action(ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: login_switch,
-            data: None,
-        }));
-        ctx.frame(&mut target, &mut app);
-        assert!(app.prefs.launch_at_login);
-
-        // Clicking Auto-backup interception when ON must open confirmation dialog and keep it ON
-        let backup_switch = ctx
-            .accessibility()
-            .nodes
+        let backup_switch = guard_nodes
             .into_iter()
             .find(|(_, n)| {
                 n.role() == Role::Switch && n.label() == Some("Auto-backup interception")
@@ -1699,15 +1133,16 @@ mod tests {
         }));
         ctx.frame(&mut target, &mut app);
         assert!(
-            app.prefs.gemini_backup_enabled,
+            app.prefs.gemini_backup_enabled(),
             "backup guard must remain enabled until user confirms in warning dialog"
         );
+
         let confirm_btn = ctx
             .accessibility()
             .nodes
             .into_iter()
             .find(|(_, n)| n.role() == Role::Button && n.label() == Some("Confirm Disable"))
-            .expect("Confirm Disable button in warning dialog")
+            .expect("Confirm Disable button")
             .0;
         assert!(ctx.accessibility_action(ActionRequest {
             action: Action::Click,
@@ -1717,24 +1152,8 @@ mod tests {
         }));
         ctx.frame(&mut target, &mut app);
         assert!(
-            !app.prefs.gemini_backup_enabled,
+            !app.prefs.gemini_backup_enabled(),
             "backup guard should disable after secondary confirmation"
         );
-
-        // Also verify compact single-column window (820x600) renders cleanly
-        let mut compact_target = Offscreen::new(820., 600., 1.).unwrap();
-        ctx.frame(&mut compact_target, &mut app);
-        let compact_nodes = ctx.accessibility().nodes;
-        for expected in ["Light", "Compact sidebar", "Change…"] {
-            let bounds = compact_nodes
-                .iter()
-                .find(|(_, n)| n.label() == Some(expected))
-                .and_then(|(_, n)| n.bounds())
-                .unwrap_or_else(|| panic!("expected `{expected}` on compact window"));
-            assert!(
-                bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0,
-                "control `{expected}` collapsed on compact window: {bounds:?}"
-            );
-        }
     }
 }

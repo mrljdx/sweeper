@@ -589,7 +589,7 @@ impl SweeperApp {
                 .danger()
                 .confirmed()
         {
-            self.confirm_disable_gemini_backup();
+            self.confirm_disable_gemini_backup(ui);
         }
         if ui.is_dialog_open("replace-selection")
             && ui

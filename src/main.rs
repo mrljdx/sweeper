@@ -231,7 +231,9 @@ fn run_gemini_backup_cli(args: impl Iterator<Item = std::ffi::OsString>, restore
         if !dry_run {
             gemini_guard::launchd::ensure_backup_watch_paths_current(lock, &dir);
         }
-        gemini_guard::backup::run_intercept(&dir, lock, dry_run).map(|s| s.failed == 0)
+        let whitelist = gemini_guard::backup::load_whitelist();
+        gemini_guard::backup::run_intercept_with_whitelist(&dir, lock, dry_run, &whitelist, !dry_run)
+            .map(|s| s.failed == 0)
     };
     match res {
         Ok(true) => ExitCode::SUCCESS,

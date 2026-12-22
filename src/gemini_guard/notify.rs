@@ -179,6 +179,7 @@ impl GeminiNotifyConfig {
                 "OPEN_ON_CLICK_BLOCKED=\"{}\"",
                 self.open_on_click_blocked.trim()
             )?;
+            file.sync_all()?;
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -240,7 +241,7 @@ pub fn in_quiet_hours_at(spec: &str, hour: u16, minute: u16) -> bool {
     }
 }
 
-fn in_quiet_hours_now(spec: &str) -> bool {
+pub fn in_quiet_hours_now(spec: &str) -> bool {
     if spec.trim().is_empty() {
         return false;
     }
