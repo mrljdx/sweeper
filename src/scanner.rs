@@ -1,6 +1,7 @@
 mod agents;
 pub mod global;
 mod projects;
+pub mod workspace_index;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,18 @@ pub use agents::{active_agent_cache, english_agent_reason};
 pub struct ScanOptions {
     pub include_ai: bool,
     pub include_global: bool,
+    pub workspace_roots: Vec<PathBuf>,
+    pub project_idle_days: u64,
+}
+
+impl ScanOptions {
+    pub fn effective_idle_days(&self) -> u64 {
+        if self.project_idle_days == 0 {
+            14
+        } else {
+            self.project_idle_days
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,22 +108,54 @@ pub fn scan_all(
     scan_all_optional(Some(root), options, progress)
 }
 
+fn collect_workspace_roots(primary: Option<&Path>, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in primary.into_iter().chain(extra.iter().map(PathBuf::as_path)) {
+        let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+        if seen.insert(canon.clone()) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
 pub fn scan_all_optional(
     root: Option<&Path>,
     options: ScanOptions,
     progress: Arc<ScanProgress>,
 ) -> Result<ScanSnapshot, String> {
-    let mut combined = ScanSnapshot::default();
+    let all_roots = collect_workspace_roots(root, &options.workspace_roots);
+    let mut combined = ScanSnapshot {
+        project_idle_days: options.effective_idle_days(),
+        ..Default::default()
+    };
+    let ws_index = if options.include_global && !all_roots.is_empty() {
+        Some(workspace_index::WorkspaceReferenceIndex::build(
+            &all_roots,
+            &progress.cancelled,
+        ))
+    } else if options.include_global {
+        Some(workspace_index::WorkspaceReferenceIndex::build(
+            &[],
+            &progress.cancelled,
+        ))
+    } else {
+        None
+    };
     for category in ScanCategory::ALL {
-        if (category == ScanCategory::Projects && root.is_none())
+        if (category == ScanCategory::Projects && root.is_none() && options.workspace_roots.is_empty())
             || (category == ScanCategory::Ai && !options.include_ai)
             || (category == ScanCategory::Global && !options.include_global)
         {
             continue;
         }
-        let fresh = scan_category(
+        let fresh = scan_category_with_context(
             category,
-            (category == ScanCategory::Projects).then_some(root).flatten(),
+            root,
+            &options.workspace_roots,
+            options.effective_idle_days(),
+            ws_index.as_ref(),
             Arc::clone(&progress),
         )?;
         combined.replace_category(category, fresh);
@@ -118,26 +163,82 @@ pub fn scan_all_optional(
     Ok(combined)
 }
 
+#[cfg(test)]
 pub fn scan_category(
     category: ScanCategory,
     workspace: Option<&Path>,
     progress: Arc<ScanProgress>,
 ) -> Result<ScanSnapshot, String> {
-    scan_one(
+    scan_category_with_context(category, workspace, &[], 14, None, progress)
+}
+
+pub fn scan_category_with_options(
+    category: ScanCategory,
+    workspace: Option<&Path>,
+    options: &ScanOptions,
+    progress: Arc<ScanProgress>,
+) -> Result<ScanSnapshot, String> {
+    let all_roots = collect_workspace_roots(workspace, &options.workspace_roots);
+    let ws_index = (category == ScanCategory::Global)
+        .then(|| workspace_index::WorkspaceReferenceIndex::build(&all_roots, &progress.cancelled));
+    scan_category_with_context(
         category,
         workspace,
+        &options.workspace_roots,
+        options.effective_idle_days(),
+        ws_index.as_ref(),
+        progress,
+    )
+}
+
+fn scan_category_with_context(
+    category: ScanCategory,
+    workspace: Option<&Path>,
+    extra_workspaces: &[PathBuf],
+    project_idle_days: u64,
+    ws_index: Option<&workspace_index::WorkspaceReferenceIndex>,
+    progress: Arc<ScanProgress>,
+) -> Result<ScanSnapshot, String> {
+    let mut snap = scan_one_multi(
+        category,
+        workspace,
+        extra_workspaces,
+        project_idle_days,
         progress,
         |kind, progress, inventory| match kind {
             ScanCategory::Ai => agents::discover(progress, &mut inventory.detected_agents),
             ScanCategory::Global => global::candidates(progress, &mut inventory.detected_dev_tools),
             ScanCategory::Projects => unreachable!("project discovery uses the chosen folder"),
         },
-    )
+    )?;
+    if category == ScanCategory::Global && !snap.global_caches.is_empty() {
+        if let Some(index) = ws_index {
+            global::classifier::classify_global_caches(&mut snap.global_caches, index);
+        } else {
+            let fallback_roots = collect_workspace_roots(workspace, extra_workspaces);
+            let cancel = AtomicBool::new(false);
+            let index = workspace_index::WorkspaceReferenceIndex::build(&fallback_roots, &cancel);
+            global::classifier::classify_global_caches(&mut snap.global_caches, &index);
+        }
+    }
+    Ok(snap)
 }
 
+#[cfg(test)]
 fn scan_one(
     category: ScanCategory,
     workspace: Option<&Path>,
+    progress: Arc<ScanProgress>,
+    discover_external: impl FnOnce(ScanCategory, &ScanProgress, &mut ScanSnapshot) -> Vec<Candidate>,
+) -> Result<ScanSnapshot, String> {
+    scan_one_multi(category, workspace, &[], 14, progress, discover_external)
+}
+
+fn scan_one_multi(
+    category: ScanCategory,
+    workspace: Option<&Path>,
+    extra_workspaces: &[PathBuf],
+    project_idle_days: u64,
     progress: Arc<ScanProgress>,
     discover_external: impl FnOnce(ScanCategory, &ScanProgress, &mut ScanSnapshot) -> Vec<Candidate>,
 ) -> Result<ScanSnapshot, String> {
@@ -158,13 +259,58 @@ fn scan_one(
             Ok::<_, String>(root)
         })
         .transpose()?;
+    let mut extra_canon = Vec::new();
+    if category == ScanCategory::Projects {
+        for extra in extra_workspaces {
+            if let Ok(canon) = extra.canonicalize()
+                && fs::read_dir(&canon).is_ok()
+                && root.as_ref() != Some(&canon)
+                && !extra_canon.contains(&canon)
+            {
+                extra_canon.push(canon);
+            }
+        }
+    }
     let mut snap = ScanSnapshot {
         workspace_root: root.clone().unwrap_or_default(),
+        project_idle_days,
         ..Default::default()
     };
     let (mut projects, mut candidates) = match category {
         ScanCategory::Projects => {
-            projects::discover(root.as_deref().ok_or("请选择项目文件夹")?, &progress)
+            let primary = root.as_deref().ok_or("请选择项目文件夹")?;
+            let (mut all_projects, mut all_candidates) = projects::discover(primary, &progress);
+            let mut seen_roots: HashSet<PathBuf> = all_projects
+                .iter()
+                .map(|p| p.root_path.clone())
+                .collect();
+            for extra in &extra_canon {
+                if progress.cancelled() {
+                    break;
+                }
+                let (extra_projects, extra_candidates) = projects::discover(extra, &progress);
+                let mut idx_map = Vec::with_capacity(extra_projects.len());
+                for proj in extra_projects {
+                    if seen_roots.insert(proj.root_path.clone()) {
+                        let new_idx = all_projects.len();
+                        all_projects.push(proj);
+                        idx_map.push(Some(new_idx));
+                    } else {
+                        idx_map.push(None);
+                    }
+                }
+                for cand in extra_candidates {
+                    if let Source::Project(old_idx) = cand.source
+                        && let Some(new_idx) = idx_map.get(old_idx).copied().flatten()
+                    {
+                        all_candidates.push(Candidate {
+                            path: cand.path,
+                            source: Source::Project(new_idx),
+                        });
+                    }
+                }
+            }
+            (all_projects, all_candidates)
         }
         ScanCategory::Ai | ScanCategory::Global => (
             Vec::new(),
@@ -299,6 +445,7 @@ fn scan_one(
                 });
             }
             Source::Global(name, ecosystem, custom_location) => {
+                let days_since_modified = days_since(modified);
                 snap.global_caches.push(GlobalCacheEntry {
                     name: name.into(),
                     ecosystem: ecosystem.into(),
@@ -306,6 +453,8 @@ fn scan_one(
                     path,
                     size_bytes,
                     file_count,
+                    days_since_modified,
+                    impact: crate::model::CleanupImpactMeta::default(),
                     stamp,
                 })
             }

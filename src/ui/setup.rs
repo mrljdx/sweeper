@@ -643,6 +643,25 @@ impl SweeperApp {
                         ui.show_file_dialog("root-folder", dialog);
                     }
                     if ui
+                        .button(lang.t("添加目录", "Add Folder"))
+                        .small()
+                        .outline()
+                        .icon(Icon::Plus)
+                        .tooltip(lang.t(
+                            "添加额外项目工作区以扩大活跃依赖保护范围",
+                            "Add extra workspace folders for broader dependency protection",
+                        ))
+                        .clicked()
+                    {
+                        let mut dialog = FileDialog::open_folder().title(
+                            lang.t("添加额外项目工作区", "Add Extra Workspace Folder"),
+                        );
+                        if let Some(p) = &self.root {
+                            dialog = dialog.directory(p);
+                        }
+                        ui.show_file_dialog("add-extra-workspace", dialog);
+                    }
+                    if ui
                         .button(lang.t("输入路径", "Enter Path"))
                         .small()
                         .ghost()
@@ -659,6 +678,48 @@ impl SweeperApp {
                         );
                     }
                 });
+
+            if !self.prefs.extra_workspaces.is_empty() {
+                let mut remove_idx = None;
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(lang.t("附加工作区：", "Extra workspaces:"))
+                        .text_size(11.5)
+                        .text_color(pal.muted);
+                    for (idx, extra) in self.prefs.extra_workspaces.iter().enumerate() {
+                        let label = prefs::prettify_home_path(extra);
+                        ui.row()
+                            .px(8)
+                            .py(3)
+                            .gap(4)
+                            .items_center()
+                            .rounded(999)
+                            .bg(pal.surface)
+                            .border(1, pal.line)
+                            .children(|ui| {
+                                ui.text(&label)
+                                    .mono()
+                                    .text_size(11.5)
+                                    .text_color(pal.ink)
+                                    .tooltip(extra.display());
+                                if ui
+                                    .button(lang.t("移除", "Remove"))
+                                    .small()
+                                    .ghost()
+                                    .icon(Icon::Close)
+                                    .icon_only()
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    self.prefs.extra_workspaces.remove(idx);
+                    self.save_preferences();
+                    *rescan = true;
+                }
+            }
 
             if let Some(input) = &mut self.manual_path {
                 let mut use_path = None;

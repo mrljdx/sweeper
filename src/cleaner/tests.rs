@@ -45,6 +45,8 @@ impl Fixture {
                 path: path.to_path_buf(),
                 size_bytes,
                 file_count,
+                days_since_modified: 0,
+                impact: Default::default(),
                 stamp,
                 name: "Cargo 压缩包".into(),
                 ecosystem: "Fixture".into(),

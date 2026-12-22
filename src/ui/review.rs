@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{CleanupImpactKind, CleanupTier};
 use cpui::CursorIcon;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -16,7 +17,9 @@ struct Selected<'a> {
     bytes: u64,
     files: u64,
     source: &'a str,
-    manual_review: bool,
+    tier: CleanupTier,
+    impact_kind: CleanupImpactKind,
+    evidence: String,
 }
 
 impl SweeperApp {
@@ -32,10 +35,32 @@ impl SweeperApp {
         let lang = self.prefs.lang;
         let mut items = Vec::with_capacity(self.checked_paths.len());
         if let Some(s) = &self.snapshot {
+            let idle_days = s.effective_project_idle_days();
             for p in &s.projects {
-                let manual_review = p.last_modified.is_none() || p.days_since_modified < 14;
+                let is_active = p.last_modified.is_none() || p.days_since_modified < idle_days;
                 for a in &p.artifacts {
                     if self.checked_paths.contains(&a.path) {
+                        let (tier, impact_kind, evidence) = if is_active {
+                            (
+                                CleanupTier::Tier2ActiveHotCache,
+                                CleanupImpactKind::RebuildSlowdown,
+                                if lang.is_en() {
+                                    format!("Active project ({}d ago) · Slows next build", p.days_since_modified)
+                                } else {
+                                    format!("活跃工程（{} 天前）· 删后下次编译变慢", p.days_since_modified)
+                                },
+                            )
+                        } else {
+                            (
+                                CleanupTier::Tier1SafeCold,
+                                CleanupImpactKind::ZeroSideEffect,
+                                if lang.is_en() {
+                                    format!("Idle {}d · Zero side-effect", p.days_since_modified)
+                                } else {
+                                    format!("项目已闲置 {} 天 · 零副作用", p.days_since_modified)
+                                },
+                            )
+                        };
                         items.push(Selected {
                             category: ScanCategory::Projects,
                             name: &a.relative_label,
@@ -43,13 +68,28 @@ impl SweeperApp {
                             bytes: a.size_bytes,
                             files: a.file_count,
                             source: &p.name,
-                            manual_review,
+                            tier,
+                            impact_kind,
+                            evidence,
                         });
                     }
                 }
             }
             for a in &s.ai_temps {
                 if self.checked_paths.contains(&a.path) {
+                    let (tier, impact_kind, evidence) = if a.needs_manual_review {
+                        (
+                            CleanupTier::Tier3HighRisk,
+                            CleanupImpactKind::ProtectedResource,
+                            lang.t("手动确认项 · AI 任务备份或临时目录", "Manual review · AI task backup/temp").to_owned(),
+                        )
+                    } else {
+                        (
+                            CleanupTier::Tier1SafeCold,
+                            CleanupImpactKind::ZeroSideEffect,
+                            lang.t("零副作用 AI 临时缓存", "Zero side-effect AI temp cache").to_owned(),
+                        )
+                    };
                     items.push(Selected {
                         category: ScanCategory::Ai,
                         name: &a.name,
@@ -57,7 +97,9 @@ impl SweeperApp {
                         bytes: a.size_bytes,
                         files: a.file_count,
                         source: lang.ai_tool(a.tool),
-                        manual_review: a.needs_manual_review,
+                        tier,
+                        impact_kind,
+                        evidence,
                     });
                 }
             }
@@ -79,7 +121,9 @@ impl SweeperApp {
                         bytes: g.size_bytes,
                         files: g.file_count,
                         source: if split { title } else { &g.ecosystem },
-                        manual_review: false,
+                        tier: g.impact.tier,
+                        impact_kind: g.impact.impact_kind,
+                        evidence: g.impact.evidence(lang.is_en()).to_owned(),
                     });
                 }
             }
@@ -203,8 +247,13 @@ impl SweeperApp {
             .map(|(idx, _)| idx)
             .collect();
 
+        let non_cold_count = all_items
+            .iter()
+            .filter(|i| i.tier != CleanupTier::Tier1SafeCold)
+            .count();
         let mut remove = None;
         let mut remove_filtered = false;
+        let mut keep_cold_only = false;
         let mut detail = None;
         let mut clear = false;
         let mut browse = false;
@@ -410,23 +459,53 @@ impl SweeperApp {
                                                         .font_semibold()
                                                         .text_color(pal.ink)
                                                         .truncate();
-                                                        if i.manual_review {
-                                                            ui.text(lang.t(
-                                                                "手动确认项",
-                                                                "Manual review",
-                                                            ))
-                                                            .text_size(11)
-                                                            .font_medium()
-                                                            .text_color(pal.ochre);
-                                                        }
+                                                        let (badge_label, badge_fg, badge_bg) = match i.tier {
+                                                            CleanupTier::Tier1SafeCold => (
+                                                                lang.t("零副作用", "Zero cost"),
+                                                                pal.accent,
+                                                                pal.accent_tint,
+                                                            ),
+                                                            CleanupTier::Tier2ActiveHotCache => match i.impact_kind {
+                                                                CleanupImpactKind::NetworkRedownload => (
+                                                                    lang.t("需重下", "Re-download"),
+                                                                    pal.blue,
+                                                                    pal.blue_tint,
+                                                                ),
+                                                                _ => (
+                                                                    lang.t("重编变慢", "Slower rebuild"),
+                                                                    pal.ochre,
+                                                                    pal.ochre_tint,
+                                                                ),
+                                                            },
+                                                            CleanupTier::Tier3HighRisk | CleanupTier::Tier0Protected => (
+                                                                lang.t("手动确认", "Manual review"),
+                                                                pal.ochre,
+                                                                pal.ochre_tint,
+                                                            ),
+                                                        };
+                                                        ui.row()
+                                                            .px(6)
+                                                            .py(1)
+                                                            .rounded(999)
+                                                            .bg(badge_bg)
+                                                            .children(|ui| {
+                                                                ui.text(badge_label)
+                                                                    .text_size(10.5)
+                                                                    .font_medium()
+                                                                    .text_color(badge_fg);
+                                                            });
                                                     },
                                                 );
-                                                ui.text(i.path.display())
-                                                    .mono()
-                                                    .text_size(12)
+                                                let sub_line = if !i.evidence.is_empty() {
+                                                    format!("{} · {}", i.evidence, i.path.display())
+                                                } else {
+                                                    i.path.display().to_string()
+                                                };
+                                                ui.text(&sub_line)
+                                                    .text_size(11.5)
                                                     .text_color(pal.muted)
                                                     .truncate()
-                                                    .tooltip(i.path.display());
+                                                    .tooltip(&sub_line);
                                                 if let Some(msg) = reason {
                                                     let prefix =
                                                         lang.t("回收失败", "Trash failed");
@@ -491,23 +570,57 @@ impl SweeperApp {
                 .gap(10)
                 .items_center()
                 .children(|ui| {
-                    ui.icon(Icon::ShieldCheck)
-                        .size(17)
-                        .text_color(if all_failed { pal.ochre } else { pal.accent });
-                    ui.text(if all_failed {
+                    let has_hot_or_risk = !all_failed && non_cold_count > 0;
+                    ui.icon(if all_failed || has_hot_or_risk {
+                        Icon::Info
+                    } else {
+                        Icon::ShieldCheck
+                    })
+                    .size(17)
+                    .text_color(if all_failed || has_hot_or_risk {
+                        pal.ochre
+                    } else {
+                        pal.accent
+                    });
+                    let bar_msg = if all_failed {
                         lang.t(
                             "所选项目上一次回收失败，可重试或确认永久删除",
                             "Previous Trash attempt failed. Retry or confirm permanent deletion.",
                         )
+                        .to_owned()
+                    } else if has_hot_or_risk {
+                        if lang.is_en() {
+                            format!(
+                                "Contains {non_cold_count} active hot caches or manual-review items (may slow rebuilds or require re-download)"
+                            )
+                        } else {
+                            format!(
+                                "注意：包含 {non_cold_count} 项活跃热缓存或手动确认项，清理可能导致重下依赖或编译变慢"
+                            )
+                        }
                     } else {
                         lang.t(
-                            "默认移入废纸篓，清空废纸篓后磁盘空间才会释放",
-                            "Items move to Trash first; space is freed when you empty Trash.",
+                            "当前全部为零副作用安全项，清理后不影响活跃项目构建与联网下载（移入废纸篓可恢复）",
+                            "All selected items are zero-side-effect safe caches; active builds stay unaffected.",
                         )
-                    })
-                    .text_sm()
-                    .text_color(pal.muted);
-                    ui.spacer();
+                        .to_owned()
+                    };
+                    ui.column().w_fill().children(|ui| {
+                        ui.text(&bar_msg)
+                            .text_sm()
+                            .text_color(if has_hot_or_risk { pal.ochre } else { pal.muted })
+                            .truncate()
+                            .tooltip(&bar_msg);
+                    });
+                    if has_hot_or_risk
+                        && ui
+                            .button(lang.t("仅保留零副作用安全项", "Keep Safe Cold Only"))
+                            .small()
+                            .outline()
+                            .clicked()
+                    {
+                        keep_cold_only = true;
+                    }
                     if all_failed
                         && ui
                             .button(lang.t("永久删除…", "Delete Permanently…"))
@@ -533,7 +646,13 @@ impl SweeperApp {
                     }
                 });
         }
-        let to_remove: Vec<PathBuf> = if remove_filtered {
+        let to_remove: Vec<PathBuf> = if keep_cold_only {
+            all_items
+                .iter()
+                .filter(|item| item.tier != CleanupTier::Tier1SafeCold)
+                .map(|item| item.path.to_path_buf())
+                .collect()
+        } else if remove_filtered {
             filtered_indices
                 .into_iter()
                 .map(|idx| all_items[idx].path.to_path_buf())
@@ -746,6 +865,7 @@ fn queue_filter_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::scan_category;
     use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
     use cpui::{Context, Offscreen};
     use std::fs;

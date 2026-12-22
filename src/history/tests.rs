@@ -52,6 +52,8 @@ fn successes_use_reviewed_measurements_and_failures_contribute_no_bytes() {
             path,
             size_bytes,
             file_count,
+            days_since_modified: 0,
+            impact: Default::default(),
         });
     }
     let report = CleanupReport {

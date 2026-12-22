@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 mod catalog;
+pub mod classifier;
 pub use catalog::{CacheLanguage, RULES};
 
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +44,9 @@ enum Select {
     Files(&'static [&'static str]),
     NamedFiles(&'static [&'static str]),
     VersionsWith(&'static str),
+    VersionsWithFiles(&'static [&'static str]),
+    NestedFiles(&'static [&'static str]),
+    NestedFolders,
 }
 
 pub fn rule_for(name: &str) -> Option<&'static Rule> {
@@ -309,18 +313,18 @@ fn version_number(name: &str) -> bool {
             .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn selected_child(
+fn selected_children(
     parent: &Path,
     child: &fs::DirEntry,
     select: Select,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Vec<PathBuf>> {
     let file_type = child.file_type()?;
     let name = child.file_name();
     let Some(name) = name.to_str() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if name.starts_with('.') || file_type.is_symlink() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let is_dir = file_type.is_dir();
     let matches = match select {
@@ -344,15 +348,82 @@ fn selected_child(
             if is_dir && version_number(name) {
                 let path = parent.join(name).join(leaf);
                 return match presence(&path) {
-                    Presence::Present => Ok(Some(path)),
-                    Presence::Missing => Ok(None),
+                    Presence::Present => Ok(vec![path]),
+                    Presence::Missing => Ok(Vec::new()),
                     Presence::Unavailable => Err(io::Error::other("unreadable cache directory")),
                 };
             }
             false
         }
+        Select::VersionsWithFiles(suffixes) => {
+            if is_dir && version_number(name) {
+                let dir = parent.join(name);
+                let mut out = Vec::new();
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let ft = entry.file_type()?;
+                    if ft.is_file() && !ft.is_symlink() {
+                        let fname = entry.file_name();
+                        if let Some(s) = fname.to_str()
+                            && !s.starts_with('.')
+                            && suffixes.iter().any(|suf| s.ends_with(suf))
+                        {
+                            out.push(entry.path());
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            false
+        }
+        Select::NestedFiles(suffixes) => {
+            if is_dir {
+                let dir = child.path();
+                let mut out = Vec::new();
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let ft = entry.file_type()?;
+                    let fname = entry.file_name();
+                    if let Some(s) = fname.to_str() {
+                        if matches!(s, ".git" | ".hg" | ".svn") {
+                            return Err(io::Error::other("vcs directory inside cache"));
+                        }
+                        if ft.is_file()
+                            && !ft.is_symlink()
+                            && !s.starts_with('.')
+                            && suffixes.iter().any(|suf| s.ends_with(suf))
+                        {
+                            out.push(entry.path());
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            false
+        }
+        Select::NestedFolders => {
+            if is_dir {
+                let dir = child.path();
+                let mut out = Vec::new();
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let ft = entry.file_type()?;
+                    let fname = entry.file_name();
+                    if let Some(s) = fname.to_str() {
+                        if matches!(s, ".git" | ".hg" | ".svn") {
+                            return Err(io::Error::other("vcs directory inside cache"));
+                        }
+                        if ft.is_dir() && !ft.is_symlink() && !s.starts_with('.') {
+                            out.push(entry.path());
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            false
+        }
     };
-    Ok(matches.then(|| child.path()))
+    Ok(if matches { vec![child.path()] } else { Vec::new() })
 }
 
 fn executable(path: &Path) -> bool {
@@ -437,9 +508,12 @@ fn discover(
             }
         };
         for entry in entries.take_while(|_| !progress.cancelled()) {
-            match entry.and_then(|e| selected_child(&location.path, &e, rule.select)) {
-                Ok(Some(path)) => found.push(Candidate { path, source }),
-                Ok(None) => (),
+            match entry.and_then(|e| selected_children(&location.path, &e, rule.select)) {
+                Ok(paths) => {
+                    for path in paths {
+                        found.push(Candidate { path, source });
+                    }
+                }
                 Err(_) => {
                     *incomplete = true;
                     progress.skipped();

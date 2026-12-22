@@ -56,6 +56,8 @@ pub(super) struct UserPrefs {
     pub(super) gemini_notify: GeminiNotifyConfig,
     pub(super) whitelisted_tasks: BTreeSet<String>,
     pub(super) last_workspace: Option<PathBuf>,
+    pub(super) extra_workspaces: Vec<PathBuf>,
+    pub(super) project_idle_days: u64,
 }
 
 impl Default for UserPrefs {
@@ -73,6 +75,8 @@ impl Default for UserPrefs {
             gemini_notify: GeminiNotifyConfig::default(),
             whitelisted_tasks: BTreeSet::new(),
             last_workspace: None,
+            extra_workspaces: Vec::new(),
+            project_idle_days: 14,
         }
     }
 }
@@ -182,6 +186,19 @@ impl UserPrefs {
                 ("workspace", ws) if !ws.is_empty() => {
                     prefs.last_workspace = Some(PathBuf::from(ws));
                 }
+                ("extra_workspace", ws) if !ws.is_empty() => {
+                    let pb = PathBuf::from(ws);
+                    if !prefs.extra_workspaces.contains(&pb) {
+                        prefs.extra_workspaces.push(pb);
+                    }
+                }
+                ("project_idle_days", s) => {
+                    if let Ok(days) = s.parse::<u64>()
+                        && matches!(days, 7 | 14 | 30)
+                    {
+                        prefs.project_idle_days = days;
+                    }
+                }
                 _ => {
                     // Preserve forward compatibility with unknown keys without wiping config.
                 }
@@ -272,10 +289,17 @@ impl UserPrefs {
                     writeln!(file, "whitelist={}", joined.join(","))?;
                 }
             }
+            writeln!(file, "project_idle_days={}", self.project_idle_days)?;
             if let Some(ws) = &self.last_workspace {
                 let raw = ws.to_string_lossy();
                 if !raw.contains('\n') && !raw.contains('\r') {
                     writeln!(file, "workspace={raw}")?;
+                }
+            }
+            for extra in &self.extra_workspaces {
+                let raw = extra.to_string_lossy();
+                if !raw.contains('\n') && !raw.contains('\r') {
+                    writeln!(file, "extra_workspace={raw}")?;
                 }
             }
             file.sync_all()?;
@@ -672,6 +696,32 @@ impl SweeperApp {
                     |ui| {
                         ui.switch(&mut self.options.include_ai, "")
                             .aria_label(ai_title);
+                    },
+                );
+                ui.separator();
+                let idle_title = lang.t("项目产物闲置自动勾选阈值", "Idle threshold for project builds");
+                setting_row(
+                    ui,
+                    pal,
+                    Icon::Clock,
+                    pal.accent,
+                    pal.accent_tint,
+                    idle_title,
+                    Some(lang.t(
+                        "仅自动勾选超过该天未修改的项目构建目录，近期活跃工程默认保留。",
+                        "Only auto-select project build dirs idle longer than this threshold.",
+                    )),
+                    |ui| {
+                        ui.select(
+                            &mut self.prefs.project_idle_days,
+                            &[
+                                (7, lang.t("7 天", "7 days")),
+                                (14, lang.t("14 天（推荐）", "14 days")),
+                                (30, lang.t("30 天", "30 days")),
+                            ],
+                        )
+                        .w(122)
+                        .aria_label(idle_title);
                     },
                 );
             },

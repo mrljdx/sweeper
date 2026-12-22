@@ -219,8 +219,32 @@ pub const RULES: &[Rule] = &[
         "caches",
         VersionsWith("transforms"),
         false,
-        "各版本 Gradle 的依赖转换产物，可从原始依赖重新生成。",
-        "Per-version artifact transform outputs can be regenerated from the input dependencies."
+        "各版本 Gradle 的依赖转换产物，活跃版本默认保留防重编。",
+        "Per-version artifact transform outputs; active versions are kept by default."
+    ),
+    rule!(
+        "Gradle",
+        Jvm,
+        "Gradle 守护进程日志",
+        "Gradle Daemon Logs",
+        GRADLE,
+        "daemon",
+        VersionsWithFiles(&[".out.log"]),
+        false,
+        "历史 Gradle Daemon 运行日志，零构建与流量代价，可安全清理。",
+        "Historical Gradle daemon log files with zero rebuild or download cost."
+    ),
+    rule!(
+        "Gradle",
+        Jvm,
+        "Gradle 临时文件",
+        "Gradle Temporary Files",
+        GRADLE,
+        ".tmp",
+        Whole,
+        false,
+        "Gradle 中断任务残留的临时目录，可安全清理。",
+        "Stale temporary directory left behind by Gradle builds."
     ),
     rule!(
         "Maven",
@@ -298,10 +322,10 @@ pub const RULES: &[Rule] = &[
         "Cargo Package Archives",
         CARGO,
         "registry/cache",
-        Folders,
+        NestedFiles(&[".crate"]),
         false,
-        "按 registry 统计下载的 crate 归档，可以重新下载。",
-        "Downloaded crate archives by registry. Cargo can fetch them again."
+        "按单个 crate 归档统计，自动与工作区 Cargo.lock 交叉比对保护锁版本。",
+        "Downloaded .crate archives cross-referenced against workspace Cargo.lock files."
     ),
     rule!(
         "Cargo",
@@ -310,10 +334,10 @@ pub const RULES: &[Rule] = &[
         "Cargo Package Sources",
         CARGO,
         "registry/src",
-        Folders,
+        NestedFolders,
         false,
-        "Cargo 从注册表归档解压的源码，可以重新生成。",
-        "Cargo can unpack these registry sources from the crate archives."
+        "按解压 crate 源码目录统计，自动保护 Cargo.lock 活跃依赖版本。",
+        "Unpacked crate source directories cross-referenced against workspace Cargo.lock."
     ),
     rule!(
         "Rustup",

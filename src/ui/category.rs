@@ -126,12 +126,21 @@ impl SweeperApp {
             self.edit_project_scope(ui);
             return;
         }
+        let mut options = self.options.clone();
+        options.workspace_roots = self.prefs.extra_workspaces.clone();
+        options.project_idle_days = self.prefs.project_idle_days;
+        let effective_workspace = workspace.or_else(|| self.root.clone());
         self.progress = Arc::new(ScanProgress::default());
         let progress = self.progress.clone();
         self.run_worker(ui, Job::Category(category), move || {
             Finished::Category(
                 category,
-                scan_category(category, workspace.as_deref(), progress),
+                scan_category_with_options(
+                    category,
+                    effective_workspace.as_deref(),
+                    &options,
+                    progress,
+                ),
             )
         });
     }

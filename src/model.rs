@@ -107,6 +107,49 @@ pub struct AiTempEntry {
     pub needs_manual_review: bool,
 }
 
+/// 四级冷热与清理代价分层模型
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CleanupTier {
+    /// 受保护只读资源（硬链接库、本地独有仓库、自定义路径），禁止直接删除
+    Tier0Protected,
+    /// 零副作用冷缓存（无工程引用/过期历史版本/日志/临时文件），唯一允许默认自动勾选
+    #[default]
+    Tier1SafeCold,
+    /// 活跃热缓存或当前工程依赖（可手动清理，绝不默认勾选，删后拖慢编译或需重下）
+    Tier2ActiveHotCache,
+    /// 高风险项（默认不勾选，需用户显式二次确认）
+    Tier3HighRisk,
+}
+
+/// 清理代价类型
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CleanupImpactKind {
+    #[default]
+    ZeroSideEffect,
+    RebuildSlowdown,
+    NetworkRedownload,
+    ProtectedResource,
+}
+
+/// 缓存项分级与可解释决策依据
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanupImpactMeta {
+    pub tier: CleanupTier,
+    pub impact_kind: CleanupImpactKind,
+    pub evidence_zh: String,
+    pub evidence_en: String,
+}
+
+impl CleanupImpactMeta {
+    pub fn evidence(&self, english: bool) -> &str {
+        if english {
+            &self.evidence_en
+        } else {
+            &self.evidence_zh
+        }
+    }
+}
+
 /// 全局开发缓存条目
 #[derive(Debug, Clone)]
 pub struct GlobalCacheEntry {
@@ -117,12 +160,20 @@ pub struct GlobalCacheEntry {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub file_count: u64,
+    pub days_since_modified: u64,
+    pub impact: CleanupImpactMeta,
 }
 
 impl GlobalCacheEntry {
     pub fn inspect_only(&self) -> bool {
         self.custom_location
+            || self.impact.tier == CleanupTier::Tier0Protected
             || crate::scanner::global::rule_for(&self.name).is_none_or(|r| r.inspect_only)
+    }
+
+    /// 仅 Tier1SafeCold 且非受保护项允许在扫描完成后默认自动勾选
+    pub fn is_auto_selectable(&self) -> bool {
+        !self.inspect_only() && self.impact.tier == CleanupTier::Tier1SafeCold
     }
 }
 
@@ -157,6 +208,7 @@ impl ScanMetrics {
 pub struct ScanSnapshot {
     pub(crate) category_metrics: [Option<ScanMetrics>; 3],
     pub workspace_root: PathBuf,
+    pub project_idle_days: u64,
     pub projects: Vec<ProjectReport>,
     pub ai_temps: Vec<AiTempEntry>,
     pub detected_agents: Vec<DetectedAgent>,
@@ -290,6 +342,9 @@ impl ScanSnapshot {
         }
         let slot = category as usize;
         self.category_metrics[slot] = fresh.category_metrics[slot].take();
+        if fresh.project_idle_days > 0 {
+            self.project_idle_days = fresh.project_idle_days;
+        }
         self.workspace_root = [ScanCategory::Projects, ScanCategory::Ai]
             .into_iter()
             .find_map(|kind| self.metrics(kind)?.workspace.clone())
@@ -405,6 +460,14 @@ impl ScanSnapshot {
             .saturating_add(cleanable_global)
     }
 
+    pub fn effective_project_idle_days(&self) -> u64 {
+        if self.project_idle_days == 0 {
+            14
+        } else {
+            self.project_idle_days
+        }
+    }
+
     /// Returns `(count, bytes)` for read-only (`inspect_only`) global caches.
     pub fn inspect_only_global_stats(&self) -> (usize, u64) {
         self.global_caches
@@ -413,9 +476,9 @@ impl ScanSnapshot {
             .fold((0, 0u64), |(n, b), g| (n + 1, b.saturating_add(g.size_bytes)))
     }
 
-    /// Smart safe selection: pre-selects low-risk rebuildable caches and idle (>=14d)
-    /// project artifacts while leaving active project builds and manual-review AI items
-    /// unchecked for user confirmation.
+    /// Smart safe selection: ONLY pre-selects Tier1SafeCold zero-side-effect caches and idle
+    /// project artifacts while leaving Tier2ActiveHotCache, active builds, and manual-review AI
+    /// items unchecked for user confirmation.
     pub fn safe_default_paths(&self) -> HashSet<PathBuf> {
         let mut paths = HashSet::new();
         for category in ScanCategory::ALL {
@@ -426,10 +489,11 @@ impl ScanSnapshot {
 
     pub fn safe_default_paths_for(&self, category: ScanCategory) -> HashSet<PathBuf> {
         let mut paths = HashSet::new();
+        let idle_days = self.effective_project_idle_days();
         match category {
             ScanCategory::Projects => {
                 for project in &self.projects {
-                    if project.last_modified.is_some() && project.days_since_modified >= 14 {
+                    if project.last_modified.is_some() && project.days_since_modified >= idle_days {
                         for artifact in &project.artifacts {
                             paths.insert(artifact.path.clone());
                         }
@@ -445,7 +509,7 @@ impl ScanSnapshot {
             }
             ScanCategory::Global => {
                 for cache in &self.global_caches {
-                    if !cache.inspect_only() {
+                    if cache.is_auto_selectable() {
                         paths.insert(cache.path.clone());
                     }
                 }
@@ -457,11 +521,12 @@ impl ScanSnapshot {
     /// Returns `(manual_count, manual_bytes)` for selectable items in a category that are
     /// intentionally left unchecked by default for user review.
     pub fn manual_review_stats(&self, category: ScanCategory) -> (usize, u64) {
+        let idle_days = self.effective_project_idle_days();
         match category {
             ScanCategory::Projects => self
                 .projects
                 .iter()
-                .filter(|p| p.last_modified.is_none() || p.days_since_modified < 14)
+                .filter(|p| p.last_modified.is_none() || p.days_since_modified < idle_days)
                 .flat_map(|p| &p.artifacts)
                 .fold((0, 0u64), |(n, b), a| (n + 1, b.saturating_add(a.size_bytes))),
             ScanCategory::Ai => self
@@ -469,8 +534,11 @@ impl ScanSnapshot {
                 .iter()
                 .filter(|a| a.needs_manual_review)
                 .fold((0, 0u64), |(n, b), a| (n + 1, b.saturating_add(a.size_bytes))),
-            // Read-only global caches cannot be selected; report them via inspect_only_global_stats.
-            ScanCategory::Global => (0, 0),
+            ScanCategory::Global => self
+                .global_caches
+                .iter()
+                .filter(|g| !g.inspect_only() && !g.is_auto_selectable())
+                .fold((0, 0u64), |(n, b), g| (n + 1, b.saturating_add(g.size_bytes))),
         }
     }
 }

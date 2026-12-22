@@ -1,6 +1,6 @@
 use super::i18n::Lang;
 use super::visual::{Palette, empty, tile};
-use crate::model::{GlobalCacheEntry, ScanSnapshot, format_bytes};
+use crate::model::{CleanupImpactKind, CleanupTier, GlobalCacheEntry, ScanSnapshot, format_bytes};
 use crate::scanner::global::{CacheLanguage, DetectedTool, Rule, rule_for};
 use cpui::{Color, CursorIcon, IconName as Icon, Ui};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -60,6 +60,8 @@ struct Group<'a> {
     entries: Vec<Entry<'a>>,
     tools: BTreeSet<&'a str>,
     bytes: u64,
+    safe_bytes: u64,
+    hot_bytes: u64,
     inspect_bytes: u64,
     files: u64,
 }
@@ -70,6 +72,8 @@ struct RuleGroup<'a> {
     purpose: String,
     safe_command: Option<&'static str>,
     read_only: bool,
+    safe_bytes: u64,
+    hot_bytes: u64,
     bytes: u64,
     files: u64,
     entries: Vec<&'a Entry<'a>>,
@@ -90,6 +94,10 @@ fn groups(snapshot: &ScanSnapshot) -> Vec<(Family, Group<'_>)> {
         group.files = group.files.saturating_add(cache.file_count);
         if cache.inspect_only() {
             group.inspect_bytes = group.inspect_bytes.saturating_add(cache.size_bytes);
+        } else if cache.is_auto_selectable() {
+            group.safe_bytes = group.safe_bytes.saturating_add(cache.size_bytes);
+        } else {
+            group.hot_bytes = group.hot_bytes.saturating_add(cache.size_bytes);
         }
         group.entries.push(Entry { cache, rule });
     }
@@ -298,6 +306,8 @@ impl Browser {
                     purpose: reason,
                     safe_command: entry.rule.and_then(|r| r.safe_command),
                     read_only: entry.cache.inspect_only(),
+                    safe_bytes: 0,
+                    hot_bytes: 0,
                     bytes: 0,
                     files: 0,
                     entries: Vec::new(),
@@ -305,6 +315,13 @@ impl Browser {
             });
             rg.bytes = rg.bytes.saturating_add(entry.cache.size_bytes);
             rg.files = rg.files.saturating_add(entry.cache.file_count);
+            if !entry.cache.inspect_only() {
+                if entry.cache.is_auto_selectable() {
+                    rg.safe_bytes = rg.safe_bytes.saturating_add(entry.cache.size_bytes);
+                } else {
+                    rg.hot_bytes = rg.hot_bytes.saturating_add(entry.cache.size_bytes);
+                }
+            }
             rg.entries.push(entry);
         }
         let mut rule_groups: Vec<RuleGroup<'_>> = by_rule.into_values().collect();
@@ -575,9 +592,34 @@ fn rule_group_row(
                                 .px(6)
                                 .py(1)
                                 .rounded(999)
-                                .bg(pal.ochre_tint)
+                                .bg(pal.paper)
+                                .border(1, pal.line)
                                 .children(|ui| {
                                     ui.text(lang.t("受保护 · 仅查看", "Protected · Inspect only"))
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(pal.muted);
+                                });
+                        } else if rg.safe_bytes > 0 && rg.hot_bytes == 0 {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded(999)
+                                .bg(pal.accent_tint)
+                                .children(|ui| {
+                                    ui.text(lang.t("零副作用冷缓存", "Safe cold cache"))
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(pal.accent);
+                                });
+                        } else if rg.hot_bytes > 0 && rg.safe_bytes == 0 {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .rounded(999)
+                                .bg(pal.ochre_tint)
+                                .children(|ui| {
+                                    ui.text(lang.t("活跃热缓存 · 默认保留", "Active hot · Kept by default"))
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(pal.ochre);
@@ -587,12 +629,18 @@ fn rule_group_row(
                                 .px(6)
                                 .py(1)
                                 .rounded(999)
-                                .bg(pal.accent_tint)
+                                .bg(pal.blue_tint)
                                 .children(|ui| {
-                                    ui.text(lang.t("可安全清理", "Safe to clean"))
-                                        .text_size(11)
-                                        .font_medium()
-                                        .text_color(pal.accent);
+                                    ui.text(format!(
+                                        "{} {} / {} {}",
+                                        lang.t("安全", "Safe"),
+                                        format_bytes(rg.safe_bytes),
+                                        lang.t("活跃", "Hot"),
+                                        format_bytes(rg.hot_bytes)
+                                    ))
+                                    .text_size(11)
+                                    .font_medium()
+                                    .text_color(pal.blue);
                                 });
                         }
                     });
@@ -676,6 +724,8 @@ fn overview(
     others: &[&DetectedTool],
 ) -> Option<Family> {
     let total_bytes = groups.iter().map(|(_, g)| g.bytes).sum::<u64>();
+    let safe_bytes = groups.iter().map(|(_, g)| g.safe_bytes).sum::<u64>();
+    let hot_bytes = groups.iter().map(|(_, g)| g.hot_bytes).sum::<u64>();
     let inspect_bytes = groups.iter().map(|(_, g)| g.inspect_bytes).sum::<u64>();
     let files = groups.iter().map(|(_, g)| g.files).sum::<u64>();
     let count = groups.iter().map(|(_, g)| g.entries.len()).sum::<usize>();
@@ -729,34 +779,49 @@ fn overview(
             ui.row().w_fill().gap(14).items_center().children(|ui| {
                 ui.text(format!(
                     "{} {}",
-                    lang.t("可选清理", "Cleanable"),
-                    format_bytes(total_bytes.saturating_sub(inspect_bytes))
+                    lang.t("推荐安全清理", "Safe Cold"),
+                    format_bytes(safe_bytes)
                 ))
                 .text_size(12)
                 .font_medium()
                 .text_color(pal.accent);
                 ui.text(format!(
                     "{} {}",
-                    lang.t("受保护仅查看（硬链接/本地仓库等）", "Protected inspect-only (shared stores / local repos)"),
+                    lang.t("活跃加速与依赖缓存（默认不选）", "Active Hot (kept by default)"),
+                    format_bytes(hot_bytes)
+                ))
+                .text_size(12)
+                .font_medium()
+                .text_color(pal.ochre);
+                ui.text(format!(
+                    "{} {}",
+                    lang.t("受保护仅查看", "Protected"),
                     format_bytes(inspect_bytes)
                 ))
                 .text_size(12)
                 .text_color(pal.muted);
             });
-            ui.canvas(cpui::Sizing::FILL, 6).paint(|p| {
+            ui.canvas(cpui::Sizing::FILL, 7).paint(|p| {
                 let w = p.size().0;
-                p.rounded(cpui::Rect::new(0., 0., w, 6.), 3., pal.line);
+                p.rounded(cpui::Rect::new(0., 0., w, 7.), 3.5, pal.line);
                 if total_bytes > 0 {
                     let mut offset = 0u64;
-                    for (i, (_, g)) in groups.iter().enumerate() {
+                    for (seg_bytes, color) in [
+                        (safe_bytes, pal.accent),
+                        (hot_bytes, pal.ochre),
+                        (inspect_bytes, pal.muted),
+                    ] {
+                        if seg_bytes == 0 {
+                            continue;
+                        }
                         let start = (offset as f64 / total_bytes as f64 * w as f64) as f32;
-                        offset = offset.saturating_add(g.bytes);
+                        offset = offset.saturating_add(seg_bytes);
                         let end = (offset as f64 / total_bytes as f64 * w as f64) as f32;
                         if end - start > 0.6 {
                             p.rounded(
-                                cpui::Rect::new(start, 0., (end - start - 1.).max(0.6), 6.),
-                                2.,
-                                hue(i, pal),
+                                cpui::Rect::new(start, 0., (end - start - 1.).max(0.6), 7.),
+                                2.5,
+                                color,
                             );
                         }
                     }
@@ -982,20 +1047,62 @@ fn entry_row(
                     check_changed = ui.checkbox(&mut on, "").aria_label(name.as_ref()).changed();
                 }
                 ui.icon(Icon::Folder).size(15).text_color(pal.muted);
+                let (badge_text, badge_color, badge_bg) = match e.impact.tier {
+                    CleanupTier::Tier0Protected => (
+                        lang.t("受保护", "Protected"),
+                        pal.muted,
+                        pal.paper,
+                    ),
+                    CleanupTier::Tier1SafeCold => (
+                        lang.t("零副作用", "Zero cost"),
+                        pal.accent,
+                        pal.accent_tint,
+                    ),
+                    CleanupTier::Tier2ActiveHotCache => match e.impact.impact_kind {
+                        CleanupImpactKind::NetworkRedownload => (
+                            lang.t("需重新下载", "Re-download"),
+                            pal.blue,
+                            pal.blue_tint,
+                        ),
+                        _ => (lang.t("重编变慢", "Slower rebuild"), pal.ochre, pal.ochre_tint),
+                    },
+                    CleanupTier::Tier3HighRisk => (
+                        lang.t("需确认", "Confirm"),
+                        pal.ochre,
+                        pal.ochre_tint,
+                    ),
+                };
+                let evidence = e.impact.evidence(lang.is_en());
                 ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(name.as_ref())
-                        .font_medium()
-                        .text_color(pal.ink)
-                        .w_fill()
-                        .truncate()
-                        .tooltip(name.as_ref());
-                    ui.text(path.display())
-                        .mono()
+                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                        ui.text(name.as_ref())
+                            .font_medium()
+                            .text_color(pal.ink)
+                            .truncate()
+                            .tooltip(name.as_ref());
+                        ui.row()
+                            .px(6)
+                            .py(1)
+                            .rounded(999)
+                            .bg(badge_bg)
+                            .children(|ui| {
+                                ui.text(badge_text)
+                                    .text_size(10.5)
+                                    .font_medium()
+                                    .text_color(badge_color);
+                            });
+                    });
+                    let subtitle = if !evidence.is_empty() {
+                        format!("{evidence} · {}", path.display())
+                    } else {
+                        path.display().to_string()
+                    };
+                    ui.text(&subtitle)
                         .text_size(11.5)
                         .text_color(pal.muted)
                         .w_fill()
                         .truncate()
-                        .tooltip(path.display());
+                        .tooltip(&subtitle);
                 });
                 ui.column().w(92).items_end().gap(3).children(|ui| {
                     ui.text(format_bytes(e.size_bytes))
@@ -1166,6 +1273,8 @@ mod tests {
                 ecosystem: rule.ecosystem.into(),
                 size_bytes: bytes,
                 file_count: files,
+                days_since_modified: 45,
+                impact: Default::default(),
                 path: exe.with_file_name(label),
                 stamp: stamp.clone(),
             });

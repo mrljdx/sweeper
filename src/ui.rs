@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::cleaner::{self, CleanupReport, TrashFailure};
 use crate::history::{Batch, History, SpaceProbe};
 use crate::model::{ScanCategory, ScanSnapshot, format_bytes};
-use crate::scanner::{ScanOptions, ScanProgress, scan_all_optional, scan_category};
+use crate::scanner::{ScanOptions, ScanProgress, scan_all_optional, scan_category_with_options};
 use cpui::{App, AppControl, Attention, FileDialogOutcome, IconName as Icon, Options, Ui, Window};
 use i18n::Lang;
 use prefs::UserPrefs;
@@ -214,7 +214,9 @@ impl SweeperApp {
         if root.is_none() && !self.options.include_ai && !self.options.include_global {
             return;
         }
-        let options = self.options.clone();
+        let mut options = self.options.clone();
+        options.workspace_roots = self.prefs.extra_workspaces.clone();
+        options.project_idle_days = self.prefs.project_idle_days;
         self.progress = Arc::new(ScanProgress::default());
         let progress = self.progress.clone();
         self.tab = Tab::Setup;
@@ -471,6 +473,17 @@ impl SweeperApp {
             Some(FileDialogOutcome::Chosen([p])) => changed = self.set_root(p.clone()),
             Some(FileDialogOutcome::Unavailable) => self.manual_path = Some(String::new()),
             _ => {}
+        }
+        if let Some(FileDialogOutcome::Chosen([p])) = ui.file_dialog_outcome("add-extra-workspace")
+            && p.is_dir()
+        {
+            if self.root.is_none() {
+                changed = self.set_root(p.clone());
+            } else if self.root.as_ref() != Some(p) && !self.prefs.extra_workspaces.contains(p) {
+                self.prefs.extra_workspaces.push(p.clone());
+                self.save_preferences();
+                changed = true;
+            }
         }
         if !ui.is_dialog_open("replace-selection") && !ui.dropped_files().is_empty() {
             match ui.dropped_files() {
@@ -926,12 +939,16 @@ pub fn run_gui() -> Result<(), cpui::Error> {
     let lang = prefs.lang;
     let auto_scan = prefs.auto_scan_on_launch;
     let root = prefs.resolved_workspace();
+    let extra_workspaces = prefs.extra_workspaces.clone();
+    let project_idle_days = prefs.project_idle_days;
     let mut app = SweeperApp {
         prefs,
         root,
         options: ScanOptions {
             include_ai: true,
             include_global: true,
+            workspace_roots: extra_workspaces,
+            project_idle_days,
         },
         startup_scan_pending: auto_scan,
         gemini_sounds: crate::gemini_guard::sounds::list_system_sounds(),
