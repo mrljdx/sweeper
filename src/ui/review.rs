@@ -571,6 +571,26 @@ impl SweeperApp {
 
     pub(super) fn dialogs(&mut self, ui: &mut Ui<'_>) {
         let lang = self.prefs.lang;
+        if ui.is_dialog_open("disable-gemini-backup")
+            && ui
+                .alert_dialog(
+                    "disable-gemini-backup",
+                    lang.t(
+                        "关闭 Gemini 自动备份拦截？",
+                        "Disable Gemini Backup Interception?",
+                    ),
+                )
+                .description(lang.t(
+                    "关闭后将停用后台拦截并移除现有 0 字节占位文件，恢复 Gemini 默认备份能力。这可能导致 Gemini 在执行任务时向 ~/.gemini/tasks/c_*/backup 拷贝大量项目文件并迅速占用磁盘空间。确定要关闭吗？",
+                    "Disabling this stops background interception and removes existing 0-byte placeholders, restoring Gemini's default backup behavior. Gemini may copy large amounts of project files into ~/.gemini/tasks/c_*/backup and quickly fill disk space. Are you sure you want to disable it?",
+                ))
+                .cancel(lang.t("保持开启", "Keep Enabled"))
+                .confirm(lang.t("确认关闭", "Confirm Disable"))
+                .danger()
+                .confirmed()
+        {
+            self.confirm_disable_gemini_backup();
+        }
         if ui.is_dialog_open("replace-selection")
             && ui
                 .alert_dialog(

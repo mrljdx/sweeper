@@ -1,6 +1,7 @@
 mod cleaner;
 #[cfg(target_os = "macos")]
 mod desktop_icon;
+mod gemini_guard;
 mod history;
 mod model;
 mod notify;
@@ -28,6 +29,29 @@ fn main() -> ExitCode {
             }
         };
     }
+
+    if let Some(first) = args.peek().and_then(|a| a.to_str()) {
+        match first {
+            "--gemini-backup-run" => {
+                args.next();
+                return run_gemini_backup_cli(args, false);
+            }
+            "--gemini-backup-restore" => {
+                args.next();
+                return run_gemini_backup_cli(args, true);
+            }
+            "--gemini-notify-watch" => {
+                args.next();
+                return run_gemini_notify_watch_cli(args);
+            }
+            "--gemini-notify-test" => {
+                args.next();
+                return run_gemini_notify_test_cli(args);
+            }
+            _ => {}
+        }
+    }
+
     let mut workspace = None;
     let mut options = ScanOptions::default();
     while let Some(arg) = args.next() {
@@ -58,7 +82,7 @@ fn main() -> ExitCode {
             Some("--include-global") => options.include_global = true,
             Some("-h" | "--help") => {
                 println!(
-                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。"
+                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。\n  sweeper --gemini-backup-run [--lock] [TASKS_DIR]\n      拦截 Gemini 任务备份目录（供 launchd 后台调用）。\n  sweeper --gemini-backup-restore [TASKS_DIR]\n      移除 0 字节占位文件，恢复 Gemini 默认备份行为。\n  sweeper --gemini-notify-watch [--config PATH] [-v]\n      通过 kqueue 监听 Gemini 日志并发送任务完成/授权提醒。"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -184,4 +208,75 @@ fn report_dev_caches(snapshot: &crate::model::ScanSnapshot) {
             );
         }
     }
+}
+
+fn run_gemini_backup_cli(args: impl Iterator<Item = std::ffi::OsString>, restore: bool) -> ExitCode {
+    let mut lock = false;
+    let mut dry_run = false;
+    let mut tasks_dir = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("--lock") => lock = true,
+            Some("-n" | "--dry-run") => dry_run = true,
+            Some("-q" | "--quiet") => {}
+            _ => tasks_dir = Some(PathBuf::from(arg)),
+        }
+    }
+    let Some(dir) = tasks_dir.or_else(gemini_guard::backup::default_tasks_dir) else {
+        return ExitCode::FAILURE;
+    };
+    let res = if restore {
+        gemini_guard::backup::run_restore(&dir, dry_run).map(|s| s.failed == 0)
+    } else {
+        gemini_guard::backup::run_intercept(&dir, lock, dry_run).map(|s| s.failed == 0)
+    };
+    match res {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("gemini-backup error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_gemini_notify_watch_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let mut config_path = None;
+    let mut verbose = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--config") => config_path = args.next().map(PathBuf::from),
+            Some("-v" | "--verbose") => verbose = true,
+            _ => {}
+        }
+    }
+    let Some(path) = config_path.or_else(gemini_guard::GeminiNotifyConfig::default_config_path) else {
+        eprintln!("无法解析 gemini-notify.conf 路径");
+        return ExitCode::FAILURE;
+    };
+    match gemini_guard::notify::watch_loop(&path, verbose) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gemini-notify watch error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_gemini_notify_test_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let cfg = gemini_guard::GeminiNotifyConfig::load_default();
+    match args.next().and_then(|a| a.into_string().ok()).as_deref() {
+        Some("complete") => {
+            gemini_guard::notify::send_test_notification(&cfg, gemini_guard::notify::NotifyEvent::Complete);
+        }
+        Some("blocked") => {
+            gemini_guard::notify::send_test_notification(&cfg, gemini_guard::notify::NotifyEvent::Blocked);
+        }
+        _ => {
+            gemini_guard::notify::send_test_notification(&cfg, gemini_guard::notify::NotifyEvent::Complete);
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            gemini_guard::notify::send_test_notification(&cfg, gemini_guard::notify::NotifyEvent::Blocked);
+        }
+    }
+    ExitCode::SUCCESS
 }

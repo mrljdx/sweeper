@@ -143,6 +143,8 @@ struct SweeperApp {
     records: Vec<Record>,
     failed: HashMap<PathBuf, TrashFailure>,
     detail: Option<(String, String)>,
+    gemini_sounds: Vec<crate::gemini_guard::SystemSound>,
+    guard_status: Option<prefs::GuardStatus>,
 }
 
 impl SweeperApp {
@@ -907,6 +909,7 @@ pub fn run_gui() -> Result<(), cpui::Error> {
     let lang = prefs.lang;
     let auto_scan = prefs.auto_scan_on_launch;
     let root = prefs.resolved_workspace();
+    prefs::reconcile_guards_on_launch(&prefs);
     let mut app = SweeperApp {
         prefs,
         root,
@@ -915,6 +918,7 @@ pub fn run_gui() -> Result<(), cpui::Error> {
             include_global: true,
         },
         startup_scan_pending: auto_scan,
+        gemini_sounds: crate::gemini_guard::sounds::list_system_sounds(),
         ..Default::default()
     };
     match History::load() {
