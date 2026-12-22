@@ -642,6 +642,48 @@ fn gemini_app_tasks_are_discovered_per_task_including_backed_up_repos() {
 }
 
 #[test]
+fn gemini_multi_user_tasks_under_users_dir_are_discovered_and_labeled() {
+    let f = Fixture::new();
+    // Multi-user layout: ~/.gemini/tasks/users/user1/c_*
+    f.file(
+        ".gemini/tasks/users/user1/c_1af4989abb102859/backup/Users/dev/Workspace/Cached/sweeper/Cargo.toml",
+        false,
+    );
+    f.file(
+        ".gemini/tasks/users/user1/c_4dcc7de9350576a7/workspace/output.txt",
+        false,
+    );
+    // 0-byte backup placeholder file must not be treated as a non-empty backup dir
+    let placeholder_task = f.0.join(".gemini/tasks/users/user1/c_6ceaa5861206d586");
+    fs::create_dir_all(placeholder_task.join("workspace")).unwrap();
+    fs::write(placeholder_task.join("backup"), b"").unwrap();
+    // Unrelated user subdir without c_* prefix must be ignored
+    f.file(".gemini/tasks/users/user1/misc/file.txt", true);
+
+    let loc = agent_locations(&f);
+    let snap = scan_one(ScanCategory::Ai, None, Arc::default(), |_, progress, _| {
+        agents::home_temps(&loc.home, &loc.codex, &loc.claude, progress)
+    })
+    .unwrap();
+
+    assert_eq!(snap.ai_temps.len(), 2);
+    let by_path: std::collections::HashMap<_, _> = snap
+        .ai_temps
+        .iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+
+    let t1 = by_path[&f.0.join(".gemini/tasks/users/user1/c_1af4989abb102859")];
+    assert_eq!(t1.tool, AiToolKind::Gemini);
+    assert_eq!(t1.category, "Gemini 任务文件备份");
+    assert_eq!(t1.name, "sweeper (user1/c_1af4989abb102859)");
+
+    let t2 = by_path[&f.0.join(".gemini/tasks/users/user1/c_4dcc7de9350576a7")];
+    assert_eq!(t2.category, "Gemini 任务工作区");
+    assert_eq!(t2.name, "user1/c_4dcc7de9350576a7");
+}
+
+#[test]
 fn codex_project_temp_dirs_in_tmp_are_discovered_and_guarded() {
     let f = Fixture::new();
     // Pattern A: mktemp random suffix containing a git worktree / Cargo project (cold).

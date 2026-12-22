@@ -395,18 +395,46 @@ fn dir_has_entries(dir: &Path) -> bool {
             .is_some()
 }
 
+fn gemini_task_dirs(tasks_root: &Path, progress: &ScanProgress) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for dir in folders_in(tasks_root, progress) {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_gemini_task_id(name) {
+            result.push(dir);
+        } else if name == "users" {
+            // New Gemini App multi-user layout: ~/.gemini/tasks/users/<user_id>/c_<id>
+            for user_dir in folders_in(&dir, progress) {
+                if user_dir
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                {
+                    continue;
+                }
+                for task_dir in folders_in(&user_dir, progress) {
+                    if task_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_gemini_task_id)
+                    {
+                        result.push(task_dir);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
 fn gemini_tasks(home: &Path, progress: &ScanProgress) -> Vec<Candidate> {
     let tasks_root = home.join(".gemini/tasks");
     if !plain_dir(&tasks_root) || !own_item(&tasks_root) {
         return Vec::new();
     }
-    folders_in(&tasks_root, progress)
+    gemini_task_dirs(&tasks_root, progress)
         .into_iter()
         .filter_map(|dir| {
-            let name = dir.file_name()?.to_string_lossy();
-            if !is_gemini_task_id(&name) {
-                return None;
-            }
             let has_backup = dir_has_entries(&dir.join("backup"));
             let has_workspace = dir_has_entries(&dir.join("workspace"));
             let category = match (has_backup, has_workspace) {
@@ -434,12 +462,26 @@ pub(super) fn task_display_name(tool: AiToolKind, path: &Path) -> String {
     }
 }
 
+fn gemini_task_user_namespace(task_dir: &Path) -> Option<String> {
+    let user_dir = task_dir.parent()?;
+    let users_dir = user_dir.parent()?;
+    if users_dir.file_name()?.to_str()? == "users" {
+        Some(user_dir.file_name()?.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 fn gemini_task_label(task_dir: &Path) -> String {
     let task_id = task_dir
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    let id_tag = match gemini_task_user_namespace(task_dir) {
+        Some(user) => format!("{user}/{task_id}"),
+        None => task_id,
+    };
     let title = read_planner_title(&task_dir.join("workspace/artifacts/planner/task.md"));
     let targets = collect_backup_targets(&task_dir.join("backup"));
     let target_summary = match targets.len() {
@@ -448,10 +490,10 @@ fn gemini_task_label(task_dir: &Path) -> String {
         _ => Some(format!("{}, {}…", targets[0], targets[1])),
     };
     match (target_summary, title) {
-        (Some(targets), Some(title)) => format!("{targets} · {title} ({task_id})"),
-        (Some(targets), None) => format!("{targets} ({task_id})"),
-        (None, Some(title)) => format!("{title} ({task_id})"),
-        (None, None) => task_id,
+        (Some(targets), Some(title)) => format!("{targets} · {title} ({id_tag})"),
+        (Some(targets), None) => format!("{targets} ({id_tag})"),
+        (None, Some(title)) => format!("{title} ({id_tag})"),
+        (None, None) => id_tag,
     }
 }
 

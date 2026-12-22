@@ -228,6 +228,9 @@ fn run_gemini_backup_cli(args: impl Iterator<Item = std::ffi::OsString>, restore
     let res = if restore {
         gemini_guard::backup::run_restore(&dir, dry_run).map(|s| s.failed == 0)
     } else {
+        if !dry_run {
+            gemini_guard::launchd::ensure_backup_watch_paths_current(lock, &dir);
+        }
         gemini_guard::backup::run_intercept(&dir, lock, dry_run).map(|s| s.failed == 0)
     };
     match res {

@@ -127,12 +127,11 @@ fn sweep_stale_trash(task_dir: &Path) {
     }
 }
 
-fn task_dirs(tasks_dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    for entry in fs::read_dir(tasks_dir)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
+fn collect_c_dirs(parent: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
         if !entry.file_name().to_string_lossy().starts_with("c_") {
             continue;
@@ -140,11 +139,79 @@ fn task_dirs(tasks_dir: &Path) -> io::Result<Vec<PathBuf>> {
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.is_dir()
         {
+            out.push(path);
+        }
+    }
+}
+
+fn task_dirs(tasks_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(tasks_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("c_") {
             dirs.push(path);
+        } else if name_str == "users" {
+            // New Gemini App multi-user layout: ~/.gemini/tasks/users/<user_id>/c_*
+            if let Ok(user_entries) = fs::read_dir(&path) {
+                for user_entry in user_entries.flatten() {
+                    if user_entry.file_name().to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                    let user_path = user_entry.path();
+                    if let Ok(umeta) = fs::symlink_metadata(&user_path)
+                        && umeta.is_dir()
+                    {
+                        collect_c_dirs(&user_path, &mut dirs);
+                    }
+                }
+            }
         }
     }
     dirs.sort();
     Ok(dirs)
+}
+
+/// Returns all directories that macOS `launchd` `WatchPaths` must monitor
+/// because `WatchPaths` is non-recursive:
+/// - `<tasks_dir>` (catches legacy `c_*` and creation of `users/`)
+/// - `<tasks_dir>/users` (catches creation of new `<user_id>/` profiles)
+/// - `<tasks_dir>/users/<user_id>` for each existing user profile (catches new `c_*` tasks)
+pub fn watch_dirs(tasks_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![tasks_dir.to_path_buf()];
+    let users_dir = tasks_dir.join("users");
+    if let Ok(meta) = fs::symlink_metadata(&users_dir)
+        && meta.is_dir()
+    {
+        paths.push(users_dir.clone());
+        if let Ok(entries) = fs::read_dir(&users_dir) {
+            let mut user_paths = Vec::new();
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if let Ok(umeta) = fs::symlink_metadata(&p)
+                    && umeta.is_dir()
+                {
+                    user_paths.push(p);
+                }
+            }
+            user_paths.sort();
+            paths.extend(user_paths);
+        }
+    }
+    paths
 }
 
 pub fn inspect_backup_stats(tasks_dir: &Path) -> BackupStats {
@@ -363,6 +430,62 @@ mod tests {
         assert_eq!(summary.skipped, 1);
         assert_eq!(summary.converted, 0);
         assert!(target.join("keep.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intercept_and_watch_dirs_support_multi_user_tasks_layout() {
+        let root = temp_tasks_dir("multi-user");
+
+        // Legacy flat task
+        let legacy_task = root.join("c_legacy01");
+        fs::create_dir_all(&legacy_task).unwrap();
+
+        // New multi-user tasks under users/user1 and users/user2
+        let u1_task_dir = root.join("users/user1/c_u1_dir");
+        fs::create_dir_all(u1_task_dir.join("backup/nested")).unwrap();
+        fs::write(u1_task_dir.join("backup/nested/blob.bin"), b"heavy").unwrap();
+
+        let u2_task_new = root.join("users/user2/c_u2_new");
+        fs::create_dir_all(&u2_task_new).unwrap();
+
+        // Hidden dir under users/ and non-c_* dir under user1/ must be ignored
+        fs::create_dir_all(root.join("users/.hidden/c_ignored")).unwrap();
+        fs::create_dir_all(root.join("users/user1/misc_dir")).unwrap();
+
+        let watched = watch_dirs(&root);
+        assert_eq!(
+            watched,
+            vec![
+                root.clone(),
+                root.join("users"),
+                root.join("users/user1"),
+                root.join("users/user2"),
+            ]
+        );
+
+        let summary = run_intercept(&root, false, false).unwrap();
+        assert_eq!(summary.matched, 3);
+        assert_eq!(summary.preblocked, 2);
+        assert_eq!(summary.converted, 1);
+        assert_eq!(summary.failed, 0);
+
+        let stats = inspect_backup_stats(&root);
+        assert_eq!(stats.total_tasks, 3);
+        assert_eq!(stats.protected_tasks, 3);
+        assert_eq!(stats.unprotected_dirs, 0);
+
+        assert!(fs::metadata(u1_task_dir.join("backup")).unwrap().is_file());
+        assert_eq!(fs::metadata(u1_task_dir.join("backup")).unwrap().len(), 0);
+        assert!(fs::metadata(u2_task_new.join("backup")).unwrap().is_file());
+
+        let restored = run_restore(&root, false).unwrap();
+        assert_eq!(restored.matched, 3);
+        assert_eq!(restored.restored, 3);
+        assert_eq!(restored.failed, 0);
+        assert!(!u1_task_dir.join("backup").exists());
+        assert!(!u2_task_new.join("backup").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

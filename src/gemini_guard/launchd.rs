@@ -160,16 +160,7 @@ fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Result<()> {
-    if !enabled {
-        bootout_and_remove(LEGACY_BACKUP_LABEL)?;
-        return bootout_and_remove(BACKUP_LABEL);
-    }
-    // Migrate legacy standalone GeminiBackup LaunchAgent if present.
-    let _ = bootout_and_remove(LEGACY_BACKUP_LABEL);
-
-    fs::create_dir_all(tasks_dir)?;
-    let exe = current_exe_path()?;
+fn render_backup_plist(exe: &Path, lock: bool, tasks_dir: &Path, watch_paths: &[PathBuf]) -> String {
     let exe_xml = xml_escape(&exe.to_string_lossy());
     let tasks_xml = xml_escape(&tasks_dir.to_string_lossy());
     let lock_arg = if lock {
@@ -177,7 +168,13 @@ pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Res
     } else {
         ""
     };
-    let xml = format!(
+    let mut watch_xml = String::new();
+    for path in watch_paths {
+        watch_xml.push_str("        <string>");
+        watch_xml.push_str(&xml_escape(&path.to_string_lossy()));
+        watch_xml.push_str("</string>\n");
+    }
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -192,8 +189,7 @@ pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Res
     </array>
     <key>WatchPaths</key>
     <array>
-        <string>{tasks_xml}</string>
-    </array>
+{watch_xml}    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>ThrottleInterval</key>
@@ -213,8 +209,42 @@ pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Res
 </dict>
 </plist>
 "#
-    );
+    )
+}
+
+pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Result<()> {
+    if !enabled {
+        bootout_and_remove(LEGACY_BACKUP_LABEL)?;
+        return bootout_and_remove(BACKUP_LABEL);
+    }
+    // Migrate legacy standalone GeminiBackup LaunchAgent if present.
+    let _ = bootout_and_remove(LEGACY_BACKUP_LABEL);
+
+    fs::create_dir_all(tasks_dir)?;
+    let exe = current_exe_path()?;
+    let watch_paths = super::backup::watch_dirs(tasks_dir);
+    let xml = render_backup_plist(&exe, lock, tasks_dir, &watch_paths);
     write_and_bootstrap(BACKUP_LABEL, &xml)
+}
+
+/// Called from `--gemini-backup-run` so if Gemini creates a new `users/<user_id>`
+/// directory at runtime, the LaunchAgent's non-recursive `WatchPaths` automatically
+/// expands to watch it too (only re-bootstraps when a watch path is actually missing).
+pub fn ensure_backup_watch_paths_current(lock: bool, tasks_dir: &Path) {
+    let Ok(path) = plist_path(BACKUP_LABEL) else {
+        return;
+    };
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return;
+    };
+    let watch_paths = super::backup::watch_dirs(tasks_dir);
+    let needs_update = watch_paths.iter().any(|p| {
+        let needle = format!("<string>{}</string>", xml_escape(&p.to_string_lossy()));
+        !existing.contains(&needle)
+    });
+    if needs_update {
+        let _ = sync_backup_agent(true, lock, tasks_dir);
+    }
 }
 
 pub fn sync_notify_agent(enabled: bool, config_path: &Path) -> io::Result<()> {
@@ -346,5 +376,22 @@ mod tests {
             xml_escape("A&B<C>\"'"),
             "A&amp;B&lt;C&gt;&quot;&apos;"
         );
+    }
+
+    #[test]
+    fn backup_plist_lists_all_multi_user_watch_paths() {
+        let plist = render_backup_plist(
+            Path::new("/Applications/Sweeper.app/Contents/MacOS/sweeper"),
+            false,
+            Path::new("/Users/dev/.gemini/tasks"),
+            &[
+                PathBuf::from("/Users/dev/.gemini/tasks"),
+                PathBuf::from("/Users/dev/.gemini/tasks/users"),
+                PathBuf::from("/Users/dev/.gemini/tasks/users/user1"),
+            ],
+        );
+        assert!(plist.contains("<string>/Users/dev/.gemini/tasks</string>"));
+        assert!(plist.contains("<string>/Users/dev/.gemini/tasks/users</string>"));
+        assert!(plist.contains("<string>/Users/dev/.gemini/tasks/users/user1</string>"));
     }
 }
