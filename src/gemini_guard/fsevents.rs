@@ -109,7 +109,11 @@ extern "C" fn fs_event_callback(
     event_flags: *const u32,
     _event_ids: *const u64,
 ) {
-    if client_callback_info.is_null() || num_events == 0 {
+    if client_callback_info.is_null()
+        || num_events == 0
+        || event_paths.is_null()
+        || event_flags.is_null()
+    {
         return;
     }
     let state = unsafe { &*(client_callback_info as *const CallbackState) };

@@ -8,8 +8,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::backup::{
-    default_whitelist_path, intercept_single_task, load_whitelist_at, resolve_task_from_path,
-    run_intercept_with_whitelist, watch_dirs,
+    TaskInterceptOutcome, default_whitelist_path, discover_gemini_task_dirs, intercept_single_task,
+    load_whitelist_at, resolve_task_from_path, watch_dirs,
 };
 use super::events::{GuardEvent, append_events_default};
 
@@ -156,9 +156,14 @@ pub fn watch_backup_loop(tasks_dir: &Path, lock: bool, verbose: bool) -> io::Res
     let (fs_tx, fs_rx) = mpsc::channel::<FsEventBatch>();
 
     let sync_vnode_watches = |fds: &mut BTreeMap<PathBuf, libc::c_int>| {
+        // Only watch the parent (`~/.gemini`) when `tasks_dir` does not exist yet; once
+        // `tasks_dir` exists, watching `~/.gemini` would wake up on unrelated Gemini/Antigravity
+        // writes (settings, tmp, etc.).
+        let parent_dir = tasks_dir.parent();
+        let tasks_exists = tasks_dir.is_dir();
         let desired: BTreeSet<PathBuf> = watch_dirs(tasks_dir)
             .into_iter()
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && !(tasks_exists && Some(p.as_path()) == parent_dir))
             .collect();
 
         // Remove stale or deleted directory watches.
@@ -253,30 +258,51 @@ pub fn watch_backup_loop(tasks_dir: &Path, lock: bool, verbose: bool) -> io::Res
         if !tasks_dir.is_dir() {
             return;
         }
-        match run_intercept_with_whitelist(tasks_dir, lock, false, &whitelist.items, true) {
-            Ok(s) => {
-                if s.preblocked > 0 || s.converted > 0 || s.failed > 0 {
+        match discover_gemini_task_dirs(tasks_dir) {
+            Ok(tasks) => {
+                let mut preblocked = 0usize;
+                let mut converted = 0usize;
+                let mut already = 0usize;
+                let mut failed = 0usize;
+                let mut reclaimed_bytes = 0u64;
+                let mut guard_events = Vec::new();
+                for task in tasks {
+                    let out = intercept_single_task(
+                        &task,
+                        lock,
+                        false,
+                        &whitelist.items,
+                        &mut guard_events,
+                    );
+                    match out {
+                        TaskInterceptOutcome::Preblocked { .. } => preblocked += 1,
+                        TaskInterceptOutcome::Converted {
+                            reclaimed_bytes: bytes,
+                            ..
+                        } => {
+                            converted += 1;
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                        }
+                        TaskInterceptOutcome::Already { .. } => already += 1,
+                        TaskInterceptOutcome::Skipped => {}
+                        TaskInterceptOutcome::RetryNeeded => failed += 1,
+                    }
+                    if out.needs_retry() {
+                        schedule_retry(retries, task.path);
+                    } else {
+                        retries.remove(&task.path);
+                    }
+                }
+                if !guard_events.is_empty() {
+                    append_events_default(&guard_events);
+                }
+                if preblocked > 0 || converted > 0 || failed > 0 {
                     log_event(
                         &format!(
-                            "sweep({reason}): preblocked={} converted={} already={} failed={} reclaimed={}B",
-                            s.preblocked, s.converted, s.already, s.failed, s.reclaimed_bytes
+                            "sweep({reason}): preblocked={preblocked} converted={converted} already={already} failed={failed} reclaimed={reclaimed_bytes}B"
                         ),
                         verbose,
                     );
-                }
-                if s.failed > 0
-                    && let Ok(tasks) = super::backup::discover_gemini_task_dirs(tasks_dir)
-                {
-                    for task in tasks {
-                        if !super::backup::is_task_whitelisted(&task, &whitelist.items) {
-                            let b = task.path.join("backup");
-                            if fs::symlink_metadata(&b).is_ok_and(|m| m.is_dir())
-                                || !b.exists()
-                            {
-                                schedule_retry(retries, task.path);
-                            }
-                        }
-                    }
                 }
             }
             Err(e) => {

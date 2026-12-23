@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,19 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize_hex())
 }
 
+fn current_exe_sha256(helper: &Path) -> Option<String> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let current = std::env::current_exe().ok()?;
+            if current == helper {
+                return None;
+            }
+            sha256_file(&current).ok()
+        })
+        .clone()
+}
+
 /// Stages the current executable to `~/Library/Application Support/Sweeper/bin/sweeper-helper`
 /// so LaunchAgents remain stable across `.app` reinstalls or DMG replacements.
 pub fn ensure_helper_staged() -> io::Result<PathBuf> {
@@ -174,7 +188,9 @@ pub fn ensure_helper_staged() -> io::Result<PathBuf> {
     }
 
     let current_ver = env!("CARGO_PKG_VERSION");
-    let current_hash = sha256_file(&current)?;
+    let current_hash = current_exe_sha256(&helper_path)
+        .map(Ok)
+        .unwrap_or_else(|| sha256_file(&current))?;
     let (staged_ver, staged_hash) = read_staged_helper_meta();
 
     if helper_path.is_file()
@@ -203,6 +219,10 @@ pub fn ensure_helper_staged() -> io::Result<PathBuf> {
             fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
         }
         drop(dst);
+        // Strip quarantine & ensure valid code signature on the staged temp file BEFORE
+        // atomically renaming it into place, avoiding any in-place mutation of `helper_path`.
+        #[cfg(target_os = "macos")]
+        ensure_helper_executable_signed(&tmp_bin);
         fs::rename(&tmp_bin, &helper_path)?;
         Ok(())
     })();
@@ -210,9 +230,6 @@ pub fn ensure_helper_staged() -> io::Result<PathBuf> {
         let _ = fs::remove_file(&tmp_bin);
         return copy_res.map(|_| helper_path);
     }
-
-    #[cfg(target_os = "macos")]
-    ensure_helper_executable_signed(&helper_path);
 
     if let Some(meta_path) = helper_meta_path() {
         let tmp_meta = dir.join(format!(".helper-meta-{}-{seq}.tmp", std::process::id()));
@@ -562,10 +579,7 @@ pub fn probe_daemon(
         if let Some(helper) = stable_helper_path() {
             let current_ver = env!("CARGO_PKG_VERSION");
             let (staged_ver, staged_hash) = read_staged_helper_meta();
-            let current_hash = std::env::current_exe()
-                .ok()
-                .filter(|p| p != &helper)
-                .and_then(|p| sha256_file(&p).ok());
+            let current_hash = current_exe_sha256(&helper);
             if prog_arg.as_deref() != Some(helper.to_string_lossy().as_ref())
                 || staged_ver.as_deref() != Some(current_ver)
                 || (current_hash.is_some() && staged_hash != current_hash)
@@ -776,16 +790,23 @@ fn write_and_bootstrap(label: &str, xml: &str, expect_running: bool) -> io::Resu
         )));
     }
 
-    // Step 5: For KeepAlive resident daemons, kickstart and wait briefly for an active PID
-    // so immediate health probes never falsely report `not running`.
+    // Step 5: For KeepAlive resident daemons, wait briefly for RunAtLoad to spawn a PID;
+    // only issue `kickstart` (WITHOUT `-k`, so we never kill a freshly spawned process!)
+    // if launchd has not spawned it yet.
     if expect_running {
-        let _ = Command::new("/bin/launchctl")
-            .args(["kickstart", "-k", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = wait_until_running(label, Duration::from_millis(1_500));
+        let info = wait_until_running(label, Duration::from_millis(400));
+        if info.pid.is_none()
+            && info.last_terminating_signal.is_none()
+            && !info.last_exit_code.is_some_and(|c| c != 0)
+        {
+            let _ = Command::new("/bin/launchctl")
+                .args(["kickstart", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = wait_until_running(label, Duration::from_millis(1_200));
+        }
     }
     Ok(())
 }
