@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+static GUARD_OP_MUTEX: Mutex<()> = Mutex::new(());
 
 use cpui::{Color, IconName as Icon, Ui};
 
@@ -59,6 +61,16 @@ impl GuardSnapshot {
     pub(super) fn any_btm_disabled(&self) -> bool {
         self.backup_health.is_btm_disabled() || self.notify_health.is_btm_disabled()
     }
+
+    pub(super) fn any_unloaded_or_tampered(&self) -> bool {
+        matches!(self.backup_health, DaemonHealthState::UnloadedOrTampered { .. })
+            || matches!(self.notify_health, DaemonHealthState::UnloadedOrTampered { .. })
+    }
+
+    pub(super) fn any_syncing(&self) -> bool {
+        matches!(self.backup_health, DaemonHealthState::UpgradeSyncing)
+            || matches!(self.notify_health, DaemonHealthState::UpgradeSyncing)
+    }
 }
 
 pub(super) struct GuardUpdate {
@@ -74,6 +86,7 @@ pub(super) struct GuardRuntime {
     pub(super) busy: bool,
     rx: Option<mpsc::Receiver<GuardUpdate>>,
     pub(super) last_probe: Option<Instant>,
+    pub(super) retry_probe_at: Option<Instant>,
     pub(super) active_tab: GuardDetailTab,
     pub(super) session_filter: SessionFilter,
     pub(super) session_query: String,
@@ -87,7 +100,7 @@ fn build_snapshot(
 ) -> GuardSnapshot {
     let tasks_dir = backup::default_tasks_dir();
     let backup_health = launchd::probe_health(
-        DaemonKind::BackupWatchPaths,
+        DaemonKind::BackupResident,
         BACKUP_LABEL,
         backup_intent,
         tasks_dir.as_deref(),
@@ -129,7 +142,7 @@ fn build_snapshot(
 ) -> GuardSnapshot {
     GuardSnapshot {
         backup_health: if backup_intent.unwrap_or(true) {
-            DaemonHealthState::HealthyStandby
+            DaemonHealthState::HealthyRunning { pid: 1000 }
         } else {
             DaemonHealthState::StoppedByUser
         },
@@ -154,12 +167,12 @@ fn run_startup_reconcile(
 ) -> GuardUpdate {
     let tasks_dir = backup::default_tasks_dir();
     let backup_probe = launchd::probe_daemon(
-        DaemonKind::BackupWatchPaths,
+        DaemonKind::BackupResident,
         BACKUP_LABEL,
         tasks_dir.as_deref(),
     );
     let backup_plan =
-        launchd::plan_reconciliation(DaemonKind::BackupWatchPaths, backup_intent, true, &backup_probe);
+        launchd::plan_reconciliation(DaemonKind::BackupResident, backup_intent, true, &backup_probe);
 
     let mut effective_backup_intent = backup_intent;
     if let Some(adopted) = backup_plan.adopted_intent {
@@ -248,6 +261,11 @@ impl SweeperApp {
 
         if let Ok(update) = res {
             self.guard.snapshot = update.snapshot;
+            self.guard.retry_probe_at = if self.guard.snapshot.any_syncing() {
+                Some(Instant::now() + Duration::from_millis(1_200))
+            } else {
+                None
+            };
             let mut prefs_changed = false;
             if let Some(adopted) = update.adopted_backup_intent
                 && self.prefs.gemini_backup_intent != Some(adopted)
@@ -280,12 +298,26 @@ impl SweeperApp {
         self.guard.rx = Some(rx);
         self.guard.busy = true;
         thread::spawn(move || {
+            // Serialize launchctl mutations so concurrent UI actions never interleave
+            // bootout/bootstrap calls.
+            let _guard = GUARD_OP_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            let need_delayed_wake = outcome
+                .as_ref()
+                .ok()
+                .is_some_and(|u| u.snapshot.any_syncing());
             if let Ok(update) = outcome {
                 let _ = tx.send(update);
             }
             drop(tx);
             waker.wake();
+            if need_delayed_wake {
+                let waker2 = waker;
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(1_250));
+                    waker2.wake();
+                });
+            }
         });
     }
 
@@ -295,6 +327,13 @@ impl SweeperApp {
         }
         if !self.guard.snapshot.probed_once {
             self.request_guard_probe(ui, true);
+            return;
+        }
+        if let Some(retry_at) = self.guard.retry_probe_at
+            && Instant::now() >= retry_at
+        {
+            self.guard.retry_probe_at = None;
+            self.request_guard_probe(ui, false);
             return;
         }
         if gained_focus {
@@ -686,10 +725,15 @@ impl SweeperApp {
                 "系统「允许在后台运行」权限已被关闭，后台守护当前未生效",
                 "macOS Background Items permission is disabled — guards are inactive",
             )
+        } else if snap.any_unloaded_or_tampered() {
+            lang.t(
+                "检测到后台守护服务未加载或配置被外部移除",
+                "Background guard daemon is unloaded or its plist was removed",
+            )
         } else {
             lang.t(
-                "检测到后台守护服务异常或配置被外部移除",
-                "Background guard daemon is unloaded or faulted",
+                "检测到后台守护进程运行异常",
+                "Background guard daemon is not running or faulted",
             )
         };
         let detail = anomaly_detail(snap, lang);
@@ -766,7 +810,7 @@ impl SweeperApp {
                     String::new()
                 };
                 format!(
-                    "launchd 0% CPU · {}/{} sessions protected{slot_note}",
+                    "FSEvents 0% idle · {}/{} sessions protected{slot_note}",
                     snap.backup_stats.protected_tasks, snap.backup_stats.total_tasks
                 )
             } else {
@@ -776,14 +820,14 @@ impl SweeperApp {
                     ""
                 };
                 format!(
-                    "守护中 (launchd 0% CPU) · 已保护 {}/{} 个会话{slot_note}",
+                    "实时守护中 (FSEvents + kqueue) · 已保护 {}/{} 个会话{slot_note}",
                     snap.backup_stats.protected_tasks, snap.backup_stats.total_tasks
                 )
             }
         } else {
             lang.t(
-                "守护中 (launchd 0% CPU · WatchPaths 待机)",
-                "Active (launchd 0% CPU · WatchPaths standby)",
+                "实时守护中 (FSEvents + kqueue · 0% 空闲占用)",
+                "Active (FSEvents + kqueue · 0% idle CPU)",
             )
             .to_owned()
         };
@@ -1054,8 +1098,8 @@ impl SweeperApp {
                                     .text_size(if compact { 24 } else { 26 })
                                     .text_color(pal.ink);
                                 ui.text(lang.t(
-                                    "由 macOS launchd 与 kqueue 原生托管，关闭 Sweeper 主窗口后依然以 0% 空闲占用持续值守。",
-                                    "Hosted natively by macOS launchd & kqueue with 0% idle overhead even when the main window is closed.",
+                                    "由 macOS launchd、FSEvents 与 kqueue 原生托管，关闭 Sweeper 主窗口后依然在后台毫秒级实时值守。",
+                                    "Hosted natively by macOS launchd, FSEvents & kqueue with millisecond real-time protection even when the main window is closed.",
                                 ))
                                 .text_sm()
                                 .text_color(pal.muted);
@@ -1401,7 +1445,7 @@ impl SweeperApp {
                     .items_center()
                     .children(|ui| {
                         ui.icon(Icon::Zap).size(13).text_color(pal.muted);
-                        ui.text(format!("{BACKUP_LABEL} · v{}", snap.helper_version))
+                        ui.text(format!("{BACKUP_LABEL} · FSEvents · v{}", snap.helper_version))
                             .mono()
                             .text_size(11.5)
                             .text_color(pal.muted)
@@ -2268,7 +2312,6 @@ fn health_pill(
 
 fn health_short_label(health: &DaemonHealthState, lang: Lang) -> String {
     match health {
-        DaemonHealthState::HealthyStandby => lang.t("待机保护中", "Standby").to_owned(),
         DaemonHealthState::HealthyRunning { .. } => lang.t("运行中", "Running").to_owned(),
         DaemonHealthState::UpgradeSyncing => lang.t("热升级同步中", "Syncing").to_owned(),
         DaemonHealthState::DisabledByMacOsBtm => {
@@ -2284,20 +2327,12 @@ fn health_short_label(health: &DaemonHealthState, lang: Lang) -> String {
 
 fn health_detail_label(health: &DaemonHealthState, lang: Lang, is_backup: bool) -> String {
     match health {
-        DaemonHealthState::HealthyStandby => {
-            if is_backup {
-                lang.t("待机守护中 · 空闲 0% CPU / 0 MB", "Standby · 0% idle CPU / 0 MB")
-                    .to_owned()
-            } else {
-                lang.t("待机就绪", "Ready").to_owned()
-            }
-        }
         DaemonHealthState::HealthyRunning { pid } => {
             if is_backup {
                 if lang.is_en() {
-                    format!("Intercepting (PID {pid})")
+                    format!("Real-time · FSEvents (PID {pid})")
                 } else {
-                    format!("正在执行拦截 (PID {pid})")
+                    format!("实时守护中 · FSEvents (PID {pid})")
                 }
             } else if lang.is_en() {
                 format!("Watching · kqueue (PID {pid})")

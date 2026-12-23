@@ -236,9 +236,9 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
 }
 
 fn apply_placeholder_perms(target: &Path, lock: bool) -> io::Result<()> {
-    let _ = set_mode(target, 0o444);
+    set_mode(target, 0o444)?;
     if lock {
-        let _ = set_immutable(target, true);
+        set_immutable(target, true)?;
     }
     Ok(())
 }
@@ -252,25 +252,97 @@ fn unlock_if_needed(target: &Path) {
     }
 }
 
+/// Atomically creates a 0-byte placeholder file with `O_CREAT | O_EXCL` and applies
+/// read-only mode + `UF_IMMUTABLE` directly on the open file descriptor (`fchmod` /
+/// `fchflags`) to eliminate any TOCTOU window between creation and locking.
 fn create_empty_placeholder(target: &Path, lock: bool) -> io::Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(target)?;
-    apply_placeholder_perms(target, lock)
+    match OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let fd = file.as_raw_fd();
+                let rc = unsafe { libc::fchmod(fd, 0o444) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "macos")]
+                if lock {
+                    let rc = unsafe { libc::fchflags(fd, libc::UF_IMMUTABLE) };
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = lock;
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                drop(file);
+                apply_placeholder_perms(target, lock)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(target)?;
+            if meta.is_file() && !meta.file_type().is_symlink() && meta.len() == 0 {
+                apply_placeholder_perms(target, lock)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
-fn sweep_stale_trash(task_dir: &Path) {
+fn next_trash_dir(task_dir: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    task_dir.join(format!(".backup.removing.{}.{seq}", std::process::id()))
+}
+
+/// Removes a trash directory, unlocking any read-only entries if needed.
+/// Returns `Ok(())` when completely gone, or `Err` when busy / still being written to.
+fn remove_dir_all_resilient(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Clear read-only/immutable bits on entries inside trash before retrying once.
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                unlock_if_needed(&cur);
+                if let Ok(entries) = fs::read_dir(&cur) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        unlock_if_needed(&p);
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+            fs::remove_dir_all(dir).map_err(|_| first_err)
+        }
+    }
+}
+
+/// Sweeps any leftover `.backup.removing.*` directories under `task_dir`.
+/// Returns `true` if any stale trash directory still remains (e.g. still held open by Gemini).
+pub fn sweep_stale_trash(task_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(task_dir) else {
-        return;
+        return false;
     };
+    let mut any_remaining = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().starts_with(".backup.removing.") {
-            let _ = fs::remove_dir_all(entry.path());
+            let p = entry.path();
+            if remove_dir_all_resilient(&p).is_err() && p.exists() {
+                any_remaining = true;
+            }
         }
     }
+    any_remaining
 }
 
 fn measure_dir_bytes(dir: &Path) -> u64 {
@@ -537,6 +609,191 @@ pub fn run_intercept(tasks_dir: &Path, lock: bool, dry_run: bool) -> io::Result<
     run_intercept_with_whitelist(tasks_dir, lock, dry_run, &BTreeSet::new(), false)
 }
 
+/// Maps any filesystem path inside `tasks_dir` (e.g. `.../c_xxx`, `.../c_xxx/backup`,
+/// or `.../c_xxx/backup/nested/file`) directly to its owning `DiscoveredTask` in O(1),
+/// allowing the resident FSEvents watcher to preempt a single task without rescanning
+/// the entire `~/.gemini/tasks` tree.
+pub fn resolve_task_from_path(tasks_dir: &Path, changed_path: &Path) -> Option<DiscoveredTask> {
+    let rel = changed_path.strip_prefix(tasks_dir).ok()?;
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_string_lossy();
+    if first.starts_with("c_") {
+        let task_id = first.into_owned();
+        let path = tasks_dir.join(&task_id);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        return Some(DiscoveredTask {
+            slot: GeminiTaskSlot::Legacy,
+            key: task_id.clone(),
+            task_id,
+            path,
+        });
+    }
+    if first == "users" {
+        let slot_name = comps.next()?.as_os_str().to_string_lossy();
+        if slot_name.starts_with('.') {
+            return None;
+        }
+        let task_comp = comps.next()?.as_os_str().to_string_lossy();
+        if !task_comp.starts_with("c_") {
+            return None;
+        }
+        let slot_str = slot_name.into_owned();
+        let task_id = task_comp.into_owned();
+        let path = tasks_dir.join("users").join(&slot_str).join(&task_id);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        let key = format!("{slot_str}/{task_id}");
+        return Some(DiscoveredTask {
+            slot: GeminiTaskSlot::User(slot_str),
+            task_id,
+            key,
+            path,
+        });
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskInterceptOutcome {
+    Preblocked { trash_pending: bool },
+    Converted { reclaimed_bytes: u64, trash_pending: bool },
+    Already { trash_pending: bool },
+    Skipped,
+    RetryNeeded,
+}
+
+impl TaskInterceptOutcome {
+    pub fn needs_retry(self) -> bool {
+        matches!(
+            self,
+            Self::RetryNeeded
+                | Self::Preblocked { trash_pending: true }
+                | Self::Converted { trash_pending: true, .. }
+                | Self::Already { trash_pending: true }
+        )
+    }
+}
+
+/// Performs fast, atomic interception on a single discovered task directory.
+/// When `backup` is already a directory, it **immediately** renames it aside and
+/// creates the locked 0B placeholder BEFORE measuring or deleting the moved tree.
+pub fn intercept_single_task(
+    task: &DiscoveredTask,
+    lock: bool,
+    dry_run: bool,
+    whitelist: &BTreeSet<String>,
+    events_out: &mut Vec<GuardEvent>,
+) -> TaskInterceptOutcome {
+    if is_task_whitelisted(task, whitelist) {
+        return TaskInterceptOutcome::Skipped;
+    }
+
+    let backup = task.path.join("backup");
+    let trash_pending = if dry_run {
+        false
+    } else {
+        sweep_stale_trash(&task.path)
+    };
+
+    match fs::symlink_metadata(&backup) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if dry_run {
+                return TaskInterceptOutcome::Preblocked { trash_pending };
+            }
+            match create_empty_placeholder(&backup, lock) {
+                Ok(()) => {
+                    events_out.push(GuardEvent::now(
+                        task.slot.event_slot_name(),
+                        task.task_id.clone(),
+                        GuardEventAction::PreemptPlaceholder,
+                        0,
+                    ));
+                    TaskInterceptOutcome::Preblocked { trash_pending }
+                }
+                Err(_) => {
+                    // Gemini may have raced and created `backup/` between metadata and create_new.
+                    // Retry once immediately via the directory conversion path.
+                    if fs::symlink_metadata(&backup).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                        convert_existing_backup_dir(task, &backup, lock, trash_pending, events_out)
+                    } else {
+                        TaskInterceptOutcome::RetryNeeded
+                    }
+                }
+            }
+        }
+        Err(_) => TaskInterceptOutcome::RetryNeeded,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return TaskInterceptOutcome::Skipped;
+            }
+            if meta.is_file() {
+                if meta.len() > 0 {
+                    return TaskInterceptOutcome::Skipped;
+                }
+                if !dry_run
+                    && lock
+                    && !is_immutable(&backup)
+                    && apply_placeholder_perms(&backup, true).is_err()
+                {
+                    return TaskInterceptOutcome::RetryNeeded;
+                }
+                return TaskInterceptOutcome::Already { trash_pending };
+            }
+            if !meta.is_dir() {
+                return TaskInterceptOutcome::Skipped;
+            }
+            if dry_run {
+                return TaskInterceptOutcome::Converted {
+                    reclaimed_bytes: 0,
+                    trash_pending,
+                };
+            }
+            convert_existing_backup_dir(task, &backup, lock, trash_pending, events_out)
+        }
+    }
+}
+
+fn convert_existing_backup_dir(
+    task: &DiscoveredTask,
+    backup: &Path,
+    lock: bool,
+    mut trash_pending: bool,
+    events_out: &mut Vec<GuardEvent>,
+) -> TaskInterceptOutcome {
+    let trash = next_trash_dir(&task.path);
+    // Step 1: Atomically move the live backup directory out of the way FIRST.
+    if fs::rename(backup, &trash).is_err() {
+        return TaskInterceptOutcome::RetryNeeded;
+    }
+    // Step 2: Immediately seal `backup` with a 0-byte (+ optional uchg) placeholder
+    // BEFORE spending any I/O measuring or deleting the renamed directory tree.
+    if create_empty_placeholder(backup, lock).is_err() {
+        // Best-effort cleanup if placeholder creation lost another micro-race.
+        let _ = remove_dir_all_resilient(&trash);
+        return TaskInterceptOutcome::RetryNeeded;
+    }
+    // Step 3: Now safely measure and remove the detached trash directory.
+    let reclaimed = measure_dir_bytes(&trash);
+    if remove_dir_all_resilient(&trash).is_err() && trash.exists() {
+        trash_pending = true;
+    }
+    events_out.push(GuardEvent::now(
+        task.slot.event_slot_name(),
+        task.task_id.clone(),
+        GuardEventAction::CleanAndLock,
+        reclaimed,
+    ));
+    TaskInterceptOutcome::Converted {
+        reclaimed_bytes: reclaimed,
+        trash_pending,
+    }
+}
+
 pub fn run_intercept_with_whitelist(
     tasks_dir: &Path,
     lock: bool,
@@ -549,87 +806,20 @@ pub fn run_intercept_with_whitelist(
     }
     let mut summary = BackupSummary::default();
     let mut events = Vec::new();
-    let pid = std::process::id();
 
     for task in discover_gemini_task_dirs(tasks_dir)? {
         summary.matched += 1;
-        if is_task_whitelisted(&task, whitelist) {
-            summary.skipped += 1;
-            continue;
-        }
-
-        let backup = task.path.join("backup");
-
-        if !dry_run {
-            sweep_stale_trash(&task.path);
-        }
-
-        match fs::symlink_metadata(&backup) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if dry_run || create_empty_placeholder(&backup, lock).is_ok() {
-                    summary.preblocked += 1;
-                    if record_events && !dry_run {
-                        events.push(GuardEvent::now(
-                            task.slot.event_slot_name(),
-                            task.task_id,
-                            GuardEventAction::PreemptPlaceholder,
-                            0,
-                        ));
-                    }
-                } else {
-                    summary.failed += 1;
-                }
+        match intercept_single_task(&task, lock, dry_run, whitelist, &mut events) {
+            TaskInterceptOutcome::Preblocked { .. } => summary.preblocked += 1,
+            TaskInterceptOutcome::Converted {
+                reclaimed_bytes, ..
+            } => {
+                summary.converted += 1;
+                summary.reclaimed_bytes = summary.reclaimed_bytes.saturating_add(reclaimed_bytes);
             }
-            Err(_) => {
-                summary.failed += 1;
-            }
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    summary.skipped += 1;
-                    continue;
-                }
-                if meta.is_file() {
-                    if meta.len() > 0 {
-                        summary.skipped += 1;
-                        continue;
-                    }
-                    if !dry_run && lock && !is_immutable(&backup) {
-                        let _ = apply_placeholder_perms(&backup, true);
-                    }
-                    summary.already += 1;
-                    continue;
-                }
-                if !meta.is_dir() {
-                    summary.skipped += 1;
-                    continue;
-                }
-
-                if dry_run {
-                    summary.converted += 1;
-                    continue;
-                }
-
-                let reclaimed = measure_dir_bytes(&backup);
-                let trash = task.path.join(format!(".backup.removing.{pid}"));
-                let _ = fs::remove_dir_all(&trash);
-                if fs::rename(&backup, &trash).is_ok()
-                    && create_empty_placeholder(&backup, lock).is_ok()
-                {
-                    let _ = fs::remove_dir_all(&trash);
-                    summary.converted += 1;
-                    summary.reclaimed_bytes = summary.reclaimed_bytes.saturating_add(reclaimed);
-                    if record_events {
-                        events.push(GuardEvent::now(
-                            task.slot.event_slot_name(),
-                            task.task_id,
-                            GuardEventAction::CleanAndLock,
-                            reclaimed,
-                        ));
-                    }
-                } else {
-                    summary.failed += 1;
-                }
-            }
+            TaskInterceptOutcome::Already { .. } => summary.already += 1,
+            TaskInterceptOutcome::Skipped => summary.skipped += 1,
+            TaskInterceptOutcome::RetryNeeded => summary.failed += 1,
         }
     }
 
@@ -686,12 +876,11 @@ pub fn set_task_whitelisted(
             Ok(())
         }
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-            let reclaimed = measure_dir_bytes(&backup);
-            let trash = task_dir.join(format!(".backup.removing.{}", std::process::id()));
-            let _ = fs::remove_dir_all(&trash);
+            let trash = next_trash_dir(task_dir);
             fs::rename(&backup, &trash)?;
             create_empty_placeholder(&backup, lock)?;
-            let _ = fs::remove_dir_all(&trash);
+            let reclaimed = measure_dir_bytes(&trash);
+            let _ = remove_dir_all_resilient(&trash);
             if record_events {
                 append_events_default(&[GuardEvent::now(
                     slot_name,
@@ -944,6 +1133,65 @@ mod tests {
         // Remove from whitelist -> re-locks placeholder
         set_task_whitelisted(&u1_task, "user1", "c_keepme01", false, false, false).unwrap();
         assert!(u1_task.join("backup").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_task_from_path_maps_nested_events_and_single_task_intercept() {
+        let root = temp_tasks_dir("resolve-path");
+        let legacy = root.join("c_abc12345");
+        let nested_dir = root.join("users/user1/c_def67890/backup/src");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(nested_dir.join("main.rs"), b"fn main() {}").unwrap();
+
+        let t1 = resolve_task_from_path(&root, &legacy.join("backup")).unwrap();
+        assert_eq!(t1.slot, GeminiTaskSlot::Legacy);
+        assert_eq!(t1.key, "c_abc12345");
+
+        let t2 = resolve_task_from_path(&root, &nested_dir.join("main.rs")).unwrap();
+        assert_eq!(t2.slot, GeminiTaskSlot::User("user1".to_owned()));
+        assert_eq!(t2.key, "user1/c_def67890");
+
+        assert!(resolve_task_from_path(&root, &root.join("users/user1/other")).is_none());
+
+        let wl = BTreeSet::new();
+        let mut events = Vec::new();
+        let out = intercept_single_task(&t2, false, false, &wl, &mut events);
+        assert_eq!(
+            out,
+            TaskInterceptOutcome::Converted {
+                reclaimed_bytes: 12,
+                trash_pending: false,
+            }
+        );
+        assert!(root.join("users/user1/c_def67890/backup").is_file());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, GuardEventAction::CleanAndLock);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fchflags_applies_uchg_atomically_and_restore_unlocks_cleanly() {
+        let root = temp_tasks_dir("uchg");
+        let task = root.join("users/user1/c_locked01");
+        fs::create_dir_all(&task).unwrap();
+
+        let summary = run_intercept(&root, true, false).unwrap();
+        assert_eq!(summary.preblocked, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(is_immutable(&task.join("backup")));
+
+        // Attempting to unlink an immutable placeholder must fail (prevents rm -rf bypass).
+        assert!(fs::remove_file(task.join("backup")).is_err());
+
+        // Restore must cleanly unlock and remove the placeholder.
+        let restored = run_restore(&root, false).unwrap();
+        assert_eq!(restored.restored, 1);
+        assert!(!task.join("backup").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::sounds::{
@@ -641,13 +641,6 @@ impl NotifierState {
     }
 }
 
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
-extern "C" fn handle_stop_signal(_sig: libc::c_int) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
 #[cfg(target_os = "macos")]
 pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
     use std::ffi::CString;
@@ -655,10 +648,11 @@ pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    // Ignore default SIGTERM/SIGINT so kqueue EVFILT_SIGNAL receives them immediately
+    // with zero race window before entering kevent().
     unsafe {
-        libc::signal(libc::SIGTERM, handle_stop_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
     }
 
     let Some(log_dir) = gemini_log_dir() else {
@@ -671,6 +665,40 @@ pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
+    }
+
+    let sig_events = [
+        libc::kevent {
+            ident: libc::SIGTERM as usize,
+            filter: libc::EVFILT_SIGNAL,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: libc::SIGINT as usize,
+            filter: libc::EVFILT_SIGNAL,
+            flags: libc::EV_ADD | libc::EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+    ];
+    let rc = unsafe {
+        libc::kevent(
+            kq,
+            sig_events.as_ptr(),
+            sig_events.len() as libc::c_int,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(kq) };
+        return Err(err);
     }
 
     let mut state = NotifierState::new(config_path.to_path_buf(), verbose);
@@ -799,7 +827,7 @@ pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
     };
     let mut read_buf = vec![0u8; 65_536];
 
-    while !STOP_REQUESTED.load(Ordering::SeqCst) {
+    loop {
         if dir_fd.is_none() {
             ensure_dir_watch(&mut dir_fd);
         }
@@ -833,11 +861,20 @@ pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
             continue;
         }
 
+        let mut stop_now = false;
         let mut dir_changed = false;
+        let mut dir_replaced = false;
         let mut file_rotated = false;
         for ev in &events[..nev as usize] {
+            if ev.filter == libc::EVFILT_SIGNAL {
+                stop_now = true;
+                break;
+            }
             if dir_fd.is_some_and(|d| ev.ident == d as usize) {
                 dir_changed = true;
+                if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
+                    dir_replaced = true;
+                }
             } else if file_obj
                 .as_ref()
                 .is_some_and(|f| ev.ident == f.as_raw_fd() as usize)
@@ -845,6 +882,17 @@ pub fn watch_loop(config_path: &Path, verbose: bool) -> io::Result<()> {
             {
                 file_rotated = true;
             }
+        }
+        if stop_now {
+            log_event("received stop signal, shutting down cleanly", verbose);
+            break;
+        }
+        if dir_replaced
+            && let Some(fd) = dir_fd.take()
+        {
+            unregister_vnode(fd);
+            unsafe { libc::close(fd) };
+            ensure_dir_watch(&mut dir_fd);
         }
 
         if let Some(f) = file_obj.as_mut() {

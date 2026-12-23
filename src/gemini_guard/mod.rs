@@ -1,5 +1,8 @@
 pub mod backup;
+pub mod backup_watch;
 pub mod events;
+#[cfg(target_os = "macos")]
+pub mod fsevents;
 pub mod launchd;
 pub mod notify;
 pub mod sounds;

@@ -5,25 +5,24 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-use super::events::{GuardEvent, GuardEventAction, append_events_default};
+use std::time::{Duration, Instant};
 
 pub const BACKUP_LABEL: &str = "dev.sweeper.gemini-backup";
 pub const NOTIFY_LABEL: &str = "dev.sweeper.gemini-notify";
 pub const LOGIN_LABEL: &str = "dev.sweeper.login";
+const SWEEPER_BUNDLE_ID: &str = "dev.sweeper.desktop";
 
 const LEGACY_BACKUP_LABEL: &str = "com.user.disable-gemini-backup";
 const LEGACY_NOTIFY_LABEL: &str = "com.user.gemini-notify";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonKind {
-    BackupWatchPaths,
+    BackupResident,
     NotifyKeepAlive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DaemonHealthState {
-    HealthyStandby,
     HealthyRunning { pid: u32 },
     UpgradeSyncing,
     DisabledByMacOsBtm,
@@ -35,10 +34,7 @@ pub enum DaemonHealthState {
 
 impl DaemonHealthState {
     pub fn is_healthy(&self) -> bool {
-        matches!(
-            self,
-            Self::HealthyStandby | Self::HealthyRunning { .. } | Self::UpgradeSyncing
-        )
+        matches!(self, Self::HealthyRunning { .. } | Self::UpgradeSyncing)
     }
 
     pub fn is_anomalous(&self) -> bool {
@@ -60,7 +56,9 @@ pub struct LaunchdPrintInfo {
     pub loaded: bool,
     pub pid: Option<u32>,
     pub state: String,
+    pub runs: Option<u64>,
     pub last_exit_code: Option<i32>,
+    pub last_terminating_signal: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,7 +68,10 @@ pub struct OsProbeSnapshot {
     pub binary_valid: bool,
     pub loaded: bool,
     pub pid: Option<u32>,
+    pub state: String,
+    pub runs: Option<u64>,
     pub last_exit_code: Option<i32>,
+    pub last_terminating_signal: Option<String>,
     pub needs_upgrade: bool,
 }
 
@@ -210,6 +211,9 @@ pub fn ensure_helper_staged() -> io::Result<PathBuf> {
         return copy_res.map(|_| helper_path);
     }
 
+    #[cfg(target_os = "macos")]
+    ensure_helper_executable_signed(&helper_path);
+
     if let Some(meta_path) = helper_meta_path() {
         let tmp_meta = dir.join(format!(".helper-meta-{}-{seq}.tmp", std::process::id()));
         let meta_res = (|| -> io::Result<()> {
@@ -222,10 +226,46 @@ pub fn ensure_helper_staged() -> io::Result<PathBuf> {
         })();
         if meta_res.is_err() {
             let _ = fs::remove_file(&tmp_meta);
+            return meta_res.map(|_| helper_path);
         }
     }
 
     Ok(helper_path)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_helper_executable_signed(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Strip quarantine xattr if present so launchd/AMFI won't block background spawn.
+    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
+        && let Ok(c_attr) = CString::new("com.apple.quarantine")
+    {
+        unsafe {
+            libc::removexattr(c_path.as_ptr(), c_attr.as_ptr(), 0);
+        }
+    }
+
+    // Verify existing code signature; if missing or invalid (e.g. unsigned dev build), apply
+    // an ad-hoc signature so Apple Silicon AMFI allows execution under launchd.
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !verified {
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -249,25 +289,49 @@ pub fn parse_print_disabled(output: &str, label: &str) -> bool {
     false
 }
 
-/// Parses `launchctl print gui/<uid>/<label>` stdout into structured health fields.
+/// Parses `launchctl print gui/<uid>/<label>` stdout into structured health fields,
+/// tracking brace depth so nested dictionaries (e.g. `endpoints = { ... }`) never
+/// clobber top-level service properties.
 pub fn parse_launchctl_print(output: &str) -> LaunchdPrintInfo {
     let mut info = LaunchdPrintInfo {
         loaded: !output.trim().is_empty(),
         ..Default::default()
     };
+    let mut depth: usize = 0;
     for line in output.lines() {
         let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("pid = ") {
-            if let Ok(pid) = val.trim().parse::<u32>() {
-                info.pid = Some(pid);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('}') {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 1 {
+            if let Some(val) = trimmed.strip_prefix("pid = ") {
+                if let Ok(pid) = val.trim().parse::<u32>() {
+                    info.pid = Some(pid);
+                }
+            } else if let Some(val) = trimmed.strip_prefix("state = ") {
+                info.state = val.trim().to_owned();
+            } else if let Some(val) = trimmed.strip_prefix("runs = ") {
+                if let Ok(runs) = val.trim().parse::<u64>() {
+                    info.runs = Some(runs);
+                }
+            } else if let Some(val) = trimmed.strip_prefix("last exit code = ") {
+                let v = val.trim();
+                if let Ok(code) = v.parse::<i32>() {
+                    info.last_exit_code = Some(code);
+                }
+            } else if let Some(val) = trimmed.strip_prefix("last terminating signal = ") {
+                let v = val.trim();
+                if !v.is_empty() && v != "(never exited)" {
+                    info.last_terminating_signal = Some(v.to_owned());
+                }
             }
-        } else if let Some(val) = trimmed.strip_prefix("state = ") {
-            info.state = val.trim().to_owned();
-        } else if let Some(val) = trimmed.strip_prefix("last exit code = ") {
-            let v = val.trim();
-            if let Ok(code) = v.parse::<i32>() {
-                info.last_exit_code = Some(code);
-            }
+        }
+        if trimmed.ends_with('{') {
+            depth += 1;
         }
     }
     info
@@ -275,7 +339,7 @@ pub fn parse_launchctl_print(output: &str) -> LaunchdPrintInfo {
 
 /// Pure health evaluator implementing the 6-state OS ground-truth model.
 pub fn evaluate_health(
-    kind: DaemonKind,
+    _kind: DaemonKind,
     user_intent: Option<bool>,
     probe: &OsProbeSnapshot,
 ) -> DaemonHealthState {
@@ -288,6 +352,24 @@ pub fn evaluate_health(
     }
 
     if probe.loaded {
+        if probe.needs_upgrade {
+            return DaemonHealthState::UpgradeSyncing;
+        }
+        // An active PID always means the resident daemon is healthy right now —
+        // never let a stale historical `last_exit_code` mark a live process as faulted.
+        if let Some(pid) = probe.pid {
+            return DaemonHealthState::HealthyRunning { pid };
+        }
+        // `spawn scheduled` is a transient launchd state right after bootstrap/restart.
+        if probe.state == "spawn scheduled" {
+            return DaemonHealthState::UpgradeSyncing;
+        }
+        if let Some(sig) = probe.last_terminating_signal.as_deref() {
+            return DaemonHealthState::Faulted {
+                exit_code: None,
+                detail: sig.to_owned(),
+            };
+        }
         if let Some(code) = probe.last_exit_code
             && code != 0
         {
@@ -296,22 +378,18 @@ pub fn evaluate_health(
                 detail: format!("exit code {code}"),
             };
         }
-        if probe.needs_upgrade {
-            return DaemonHealthState::UpgradeSyncing;
-        }
-        return match kind {
-            DaemonKind::BackupWatchPaths => match probe.pid {
-                Some(pid) => DaemonHealthState::HealthyRunning { pid },
-                // WatchPaths agents exit when idle — no active PID is healthy standby!
-                None => DaemonHealthState::HealthyStandby,
-            },
-            DaemonKind::NotifyKeepAlive => match probe.pid {
-                Some(pid) => DaemonHealthState::HealthyRunning { pid },
-                None => DaemonHealthState::Faulted {
-                    exit_code: probe.last_exit_code,
-                    detail: "not running".to_owned(),
-                },
-            },
+        let detail = if probe.runs == Some(0)
+            && matches!(probe.state.as_str(), "" | "waiting" | "not running")
+        {
+            "not running (check Login Items)".to_owned()
+        } else if !probe.state.is_empty() {
+            probe.state.clone()
+        } else {
+            "not running".to_owned()
+        };
+        return DaemonHealthState::Faulted {
+            exit_code: probe.last_exit_code,
+            detail,
         };
     }
 
@@ -367,7 +445,7 @@ pub fn plan_reconciliation(
         return ReconcilePlan {
             adopted_intent: Some(true),
             should_install_or_upgrade: needs_sync,
-            should_run_intercept: kind == DaemonKind::BackupWatchPaths && needs_sync,
+            should_run_intercept: kind == DaemonKind::BackupResident && needs_sync,
             health: if needs_sync {
                 DaemonHealthState::UpgradeSyncing
             } else {
@@ -381,17 +459,17 @@ pub fn plan_reconciliation(
         return ReconcilePlan {
             adopted_intent: Some(true),
             should_install_or_upgrade: true,
-            should_run_intercept: kind == DaemonKind::BackupWatchPaths,
+            should_run_intercept: kind == DaemonKind::BackupResident,
             health: DaemonHealthState::UpgradeSyncing,
         };
     }
 
-    // User wants it ON and it is loaded, but binary/watch_paths need silent hot-upgrade
+    // User wants it ON and it is loaded, but binary/plist config needs silent hot-upgrade
     if user_intent == Some(true) && probe.loaded && probe.needs_upgrade {
         return ReconcilePlan {
             adopted_intent: None,
             should_install_or_upgrade: true,
-            should_run_intercept: kind == DaemonKind::BackupWatchPaths,
+            should_run_intercept: kind == DaemonKind::BackupResident,
             health: DaemonHealthState::UpgradeSyncing,
         };
     }
@@ -461,7 +539,7 @@ fn extract_first_program_arg(plist_xml: &str) -> Option<String> {
 pub fn probe_daemon(
     kind: DaemonKind,
     label: &str,
-    tasks_dir: Option<&Path>,
+    _tasks_dir: Option<&Path>,
 ) -> OsProbeSnapshot {
     let plist_file = plist_path(label).ok();
     let plist_text = plist_file
@@ -478,28 +556,40 @@ pub fn probe_daemon(
     let btm_disabled = is_btm_disabled(label);
     let print_info = query_launchctl_print(label);
 
-    // Determine whether helper binary or WatchPaths need a silent hot-upgrade.
+    // Determine whether helper binary or plist schema need a silent hot-upgrade.
     let mut needs_upgrade = false;
     if plist_exists {
         if let Some(helper) = stable_helper_path() {
             let current_ver = env!("CARGO_PKG_VERSION");
-            let staged_ver = read_staged_helper_version();
+            let (staged_ver, staged_hash) = read_staged_helper_meta();
+            let current_hash = std::env::current_exe()
+                .ok()
+                .filter(|p| p != &helper)
+                .and_then(|p| sha256_file(&p).ok());
             if prog_arg.as_deref() != Some(helper.to_string_lossy().as_ref())
                 || staged_ver.as_deref() != Some(current_ver)
+                || (current_hash.is_some() && staged_hash != current_hash)
                 || !helper.is_file()
             {
                 needs_upgrade = true;
             }
         }
-        if kind == DaemonKind::BackupWatchPaths
-            && let Some(dir) = tasks_dir
-            && let Some(xml) = plist_text.as_deref()
-        {
-            let expected = super::backup::watch_dirs(dir);
-            if expected.iter().any(|p| {
-                let needle = format!("<string>{}</string>", xml_escape(&p.to_string_lossy()));
-                !xml.contains(&needle)
-            }) {
+        if let Some(xml) = plist_text.as_deref() {
+            // Upgrade older plists that lack macOS 13+ BTM bundle attribution.
+            if !xml.contains("<key>AssociatedBundleIdentifiers</key>") {
+                needs_upgrade = true;
+            }
+            // Silently migrate legacy WatchPaths backup agents to resident FSEvents+kqueue mode.
+            if kind == DaemonKind::BackupResident
+                && (!xml.contains("<string>--gemini-backup-watch</string>")
+                    || xml.contains("<key>WatchPaths</key>"))
+            {
+                needs_upgrade = true;
+            }
+            // Upgrade older notify agents with 5s throttle or shared stderr/runtime log path.
+            if kind == DaemonKind::NotifyKeepAlive
+                && !xml.contains("/tmp/sweeper-gemini-notify.err.log")
+            {
                 needs_upgrade = true;
             }
         }
@@ -511,7 +601,10 @@ pub fn probe_daemon(
         binary_valid,
         loaded: print_info.loaded,
         pid: print_info.pid,
+        state: print_info.state,
+        runs: print_info.runs,
         last_exit_code: print_info.last_exit_code,
+        last_terminating_signal: print_info.last_terminating_signal,
         needs_upgrade,
     }
 }
@@ -540,22 +633,61 @@ pub fn open_macos_login_items() {
 pub fn open_macos_login_items() {}
 
 #[cfg(target_os = "macos")]
+fn wait_until_unloaded(label: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !query_launchctl_print(label).loaded {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_until_running(label: &str, timeout: Duration) -> LaunchdPrintInfo {
+    let deadline = Instant::now() + timeout;
+    let mut last = LaunchdPrintInfo::default();
+    while Instant::now() < deadline {
+        last = query_launchctl_print(label);
+        if last.pid.is_some() {
+            return last;
+        }
+        if last.last_terminating_signal.is_some()
+            || last.last_exit_code.is_some_and(|c| c != 0)
+        {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    last
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_service(label: &str, path: &Path) {
+    let domain = format!("gui/{}", uid());
+    let target = format!("{domain}/{label}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if path.is_file() {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    wait_until_unloaded(label, Duration::from_millis(1_500));
+}
+
+#[cfg(target_os = "macos")]
 fn bootout_and_remove(label: &str) -> io::Result<()> {
     let path = plist_path(label)?;
-    let domain = format!("gui/{}", uid());
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &domain])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &format!("{domain}/{label}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    bootout_service(label, &path);
     if path.is_file() {
         fs::remove_file(path)?;
     }
@@ -568,10 +700,16 @@ fn bootout_and_remove(_label: &str) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn write_and_bootstrap(label: &str, xml: &str) -> io::Result<()> {
+fn write_and_bootstrap(label: &str, xml: &str, expect_running: bool) -> io::Result<()> {
     let dir = launch_agents_dir()?;
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{label}.plist"));
+
+    // Step 1: Unload any existing service BEFORE overwriting the plist and wait until
+    // launchd confirms teardown (prevents EIO / ThrottleInterval conflicts).
+    bootout_service(label, &path);
+
+    // Step 2: Atomically write and validate the new plist.
     let tmp = dir.join(format!(".{label}-{}.tmp", std::process::id()));
     let write_res = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
@@ -589,45 +727,71 @@ fn write_and_bootstrap(label: &str, xml: &str) -> io::Result<()> {
         .args(["-lint"])
         .arg(&path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Ok(status) = lint
-        && !status.success()
+        .output();
+    if let Ok(out) = lint
+        && !out.status.success()
     {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("plutil validation failed for {label}"),
+            format!("plutil validation failed for {label}: {stderr}"),
         ));
     }
 
+    // Step 3: Clear any stale launchctl disabled flag for this label.
     let domain = format!("gui/{}", uid());
+    let target = format!("{domain}/{label}");
     let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &domain])
-        .arg(&path)
+        .args(["enable", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    let status = Command::new("/bin/launchctl")
-        .args(["bootstrap", &domain])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
+    // Step 4: Bootstrap into gui/<uid>, capturing real stderr and retrying once on transient
+    // launchd teardown races (e.g. error 5 Input/output error).
+    let run_bootstrap = || {
+        Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .output()
+    };
+    let mut out = run_bootstrap()?;
+    if !out.status.success() {
+        std::thread::sleep(Duration::from_millis(200));
+        bootout_service(label, &path);
+        out = run_bootstrap()?;
+    }
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let detail = if detail.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        } else {
+            detail
+        };
         return Err(io::Error::other(format!(
-            "launchctl bootstrap failed for {label} (exit {:?})",
-            status.code()
+            "launchctl bootstrap failed for {label} (exit {:?}): {detail}",
+            out.status.code()
         )));
+    }
+
+    // Step 5: For KeepAlive resident daemons, kickstart and wait briefly for an active PID
+    // so immediate health probes never falsely report `not running`.
+    if expect_running {
+        let _ = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = wait_until_running(label, Duration::from_millis(1_500));
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn write_and_bootstrap(_label: &str, _xml: &str) -> io::Result<()> {
+fn write_and_bootstrap(_label: &str, _xml: &str, _expect_running: bool) -> io::Result<()> {
     Ok(())
 }
 
@@ -654,7 +818,7 @@ fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-fn render_backup_plist(exe: &Path, lock: bool, tasks_dir: &Path, watch_paths: &[PathBuf]) -> String {
+fn render_backup_plist(exe: &Path, lock: bool, tasks_dir: &Path) -> String {
     let exe_xml = xml_escape(&exe.to_string_lossy());
     let tasks_xml = xml_escape(&tasks_dir.to_string_lossy());
     let lock_arg = if lock {
@@ -662,12 +826,6 @@ fn render_backup_plist(exe: &Path, lock: bool, tasks_dir: &Path, watch_paths: &[
     } else {
         ""
     };
-    let mut watch_xml = String::new();
-    for path in watch_paths {
-        watch_xml.push_str("        <string>");
-        watch_xml.push_str(&xml_escape(&path.to_string_lossy()));
-        watch_xml.push_str("</string>\n");
-    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -675,27 +833,22 @@ fn render_backup_plist(exe: &Path, lock: bool, tasks_dir: &Path, watch_paths: &[
 <dict>
     <key>Label</key>
     <string>{BACKUP_LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{SWEEPER_BUNDLE_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{exe_xml}</string>
-        <string>--gemini-backup-run</string>
+        <string>--gemini-backup-watch</string>
 {lock_arg}        <string>{tasks_xml}</string>
     </array>
-    <key>WatchPaths</key>
-    <array>
-{watch_xml}    </array>
     <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
     <true/>
     <key>ThrottleInterval</key>
     <integer>1</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>LowPriorityIO</key>
-    <true/>
-    <key>LowPriorityBackgroundIO</key>
-    <true/>
-    <key>Nice</key>
-    <integer>10</integer>
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
@@ -716,34 +869,8 @@ pub fn sync_backup_agent(enabled: bool, lock: bool, tasks_dir: &Path) -> io::Res
 
     fs::create_dir_all(tasks_dir)?;
     let exe = ensure_helper_staged().or_else(|_| current_exe_path())?;
-    let watch_paths = super::backup::watch_dirs(tasks_dir);
-    let xml = render_backup_plist(&exe, lock, tasks_dir, &watch_paths);
-    write_and_bootstrap(BACKUP_LABEL, &xml)
-}
-
-/// Called from `--gemini-backup-run` so if Gemini creates a new `users/<user_id>`
-/// directory at runtime, the LaunchAgent's non-recursive `WatchPaths` automatically
-/// expands to watch it too (only re-bootstraps when a watch path is actually missing).
-pub fn ensure_backup_watch_paths_current(lock: bool, tasks_dir: &Path) {
-    let Ok(path) = plist_path(BACKUP_LABEL) else {
-        return;
-    };
-    let Ok(existing) = fs::read_to_string(&path) else {
-        return;
-    };
-    let watch_paths = super::backup::watch_dirs(tasks_dir);
-    let needs_update = watch_paths.iter().any(|p| {
-        let needle = format!("<string>{}</string>", xml_escape(&p.to_string_lossy()));
-        !existing.contains(&needle)
-    });
-    if needs_update && sync_backup_agent(true, lock, tasks_dir).is_ok() {
-        append_events_default(&[GuardEvent::now(
-            "watchpaths",
-            "launchd",
-            GuardEventAction::DaemonHealed,
-            0,
-        )]);
-    }
+    let xml = render_backup_plist(&exe, lock, tasks_dir);
+    write_and_bootstrap(BACKUP_LABEL, &xml, true)
 }
 
 pub fn sync_notify_agent(enabled: bool, config_path: &Path) -> io::Result<()> {
@@ -764,6 +891,10 @@ pub fn sync_notify_agent(enabled: bool, config_path: &Path) -> io::Result<()> {
 <dict>
     <key>Label</key>
     <string>{NOTIFY_LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{SWEEPER_BUNDLE_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{exe_xml}</string>
@@ -776,7 +907,7 @@ pub fn sync_notify_agent(enabled: bool, config_path: &Path) -> io::Result<()> {
     <key>KeepAlive</key>
     <true/>
     <key>ThrottleInterval</key>
-    <integer>5</integer>
+    <integer>1</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>LowPriorityIO</key>
@@ -793,12 +924,12 @@ pub fn sync_notify_agent(enabled: bool, config_path: &Path) -> io::Result<()> {
     <key>StandardOutPath</key>
     <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/sweeper-gemini-notify.log</string>
+    <string>/tmp/sweeper-gemini-notify.err.log</string>
 </dict>
 </plist>
 "#
     );
-    write_and_bootstrap(NOTIFY_LABEL, &xml)
+    write_and_bootstrap(NOTIFY_LABEL, &xml, true)
 }
 
 pub fn sync_login_agent(enabled: bool) -> io::Result<()> {
@@ -822,6 +953,10 @@ pub fn sync_login_agent(enabled: bool) -> io::Result<()> {
 <dict>
     <key>Label</key>
     <string>{LOGIN_LABEL}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{SWEEPER_BUNDLE_ID}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
 {args_xml}
@@ -1012,22 +1147,19 @@ mod tests {
     }
 
     #[test]
-    fn backup_plist_lists_all_multi_user_watch_paths() {
+    fn backup_plist_uses_resident_fsevents_watcher_and_btm_bundle_id() {
         let plist = render_backup_plist(
             Path::new("/Users/dev/Library/Application Support/Sweeper/bin/sweeper-helper"),
-            false,
+            true,
             Path::new("/Users/dev/.gemini/tasks"),
-            &[
-                PathBuf::from("/Users/dev/.gemini"),
-                PathBuf::from("/Users/dev/.gemini/tasks"),
-                PathBuf::from("/Users/dev/.gemini/tasks/users"),
-                PathBuf::from("/Users/dev/.gemini/tasks/users/user1"),
-            ],
         );
-        assert!(plist.contains("<string>/Users/dev/.gemini</string>"));
-        assert!(plist.contains("<string>/Users/dev/.gemini/tasks</string>"));
-        assert!(plist.contains("<string>/Users/dev/.gemini/tasks/users</string>"));
-        assert!(plist.contains("<string>/Users/dev/.gemini/tasks/users/user1</string>"));
+        assert!(plist.contains("<string>--gemini-backup-watch</string>"));
+        assert!(plist.contains("<string>--lock</string>"));
+        assert!(plist.contains("<key>KeepAlive</key>"));
+        assert!(plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(plist.contains("<string>dev.sweeper.desktop</string>"));
+        assert!(!plist.contains("<key>WatchPaths</key>"));
+        assert!(!plist.contains("<key>LowPriorityIO</key>"));
     }
 
     #[test]
@@ -1043,64 +1175,92 @@ disabled services = {
         assert!(!parse_print_disabled(disabled_out, NOTIFY_LABEL));
         assert!(parse_print_disabled(disabled_out, "com.example.other"));
 
-        let standby_print = r#"
-gui/501/dev.sweeper.gemini-backup = {
-    state = not running
-    last exit code = 0
-}
-"#;
-        let info = parse_launchctl_print(standby_print);
-        assert!(info.loaded);
-        assert_eq!(info.pid, None);
-        assert_eq!(info.state, "not running");
-        assert_eq!(info.last_exit_code, Some(0));
-
-        let running_print = r#"
+        let nested_print = r#"
 gui/501/dev.sweeper.gemini-notify = {
     state = running
     pid = 4812
-    last exit code = 0
+    runs = 3
+    last exit code = 15
+    endpoints = {
+        state = not running
+        pid = 99999
+    }
 }
 "#;
-        let rinfo = parse_launchctl_print(running_print);
+        let rinfo = parse_launchctl_print(nested_print);
         assert!(rinfo.loaded);
         assert_eq!(rinfo.pid, Some(4812));
+        assert_eq!(rinfo.state, "running");
+        assert_eq!(rinfo.runs, Some(3));
+        assert_eq!(rinfo.last_exit_code, Some(15));
+
+        let killed_print = r#"
+gui/501/dev.sweeper.gemini-notify = {
+    state = not running
+    runs = 1
+    last exit code = (never exited)
+    last terminating signal = Killed: 9
+}
+"#;
+        let kinfo = parse_launchctl_print(killed_print);
+        assert!(kinfo.loaded);
+        assert_eq!(kinfo.pid, None);
+        assert_eq!(kinfo.last_exit_code, None);
+        assert_eq!(kinfo.last_terminating_signal.as_deref(), Some("Killed: 9"));
     }
 
     #[test]
-    fn reconciler_adopts_loaded_daemon_on_upgrade_detects_btm_and_standby() {
-        // 1. WatchPaths standby (no PID, exit code 0) -> HealthyStandby
-        let standby_probe = OsProbeSnapshot {
+    fn reconciler_adopts_loaded_daemon_on_upgrade_detects_btm_and_prioritizes_live_pid() {
+        // 1. Live running PID with stale non-zero historical exit code -> still HealthyRunning!
+        let running_with_history = OsProbeSnapshot {
             btm_disabled: false,
             plist_exists: true,
             binary_valid: true,
             loaded: true,
-            pid: None,
-            last_exit_code: Some(0),
+            pid: Some(4242),
+            state: "running".to_owned(),
+            runs: Some(2),
+            last_exit_code: Some(15),
+            last_terminating_signal: None,
             needs_upgrade: false,
         };
         assert_eq!(
-            evaluate_health(DaemonKind::BackupWatchPaths, Some(true), &standby_probe),
-            DaemonHealthState::HealthyStandby
+            evaluate_health(DaemonKind::BackupResident, Some(true), &running_with_history),
+            DaemonHealthState::HealthyRunning { pid: 4242 }
         );
 
-        // 2. Upgrade/reinstall with empty user_intent (None) while launchd is already loaded -> Adopt!
+        // 2. Transient `spawn scheduled` state -> UpgradeSyncing (NOT Faulted)
+        let spawning_probe = OsProbeSnapshot {
+            pid: None,
+            state: "spawn scheduled".to_owned(),
+            last_exit_code: None,
+            ..running_with_history.clone()
+        };
+        assert_eq!(
+            evaluate_health(DaemonKind::NotifyKeepAlive, Some(true), &spawning_probe),
+            DaemonHealthState::UpgradeSyncing
+        );
+
+        // 3. Upgrade/reinstall with empty user_intent (None) while launchd is already loaded -> Adopt!
         let plan_adopt = plan_reconciliation(
-            DaemonKind::BackupWatchPaths,
+            DaemonKind::BackupResident,
             None,
             true,
-            &standby_probe,
+            &running_with_history,
         );
         assert_eq!(plan_adopt.adopted_intent, Some(true));
-        assert_eq!(plan_adopt.health, DaemonHealthState::HealthyStandby);
+        assert_eq!(
+            plan_adopt.health,
+            DaemonHealthState::HealthyRunning { pid: 4242 }
+        );
 
-        // 3. Upgrade where plist/helper drifted -> Adopt + Hot-Upgrade
+        // 4. Upgrade where plist/helper drifted (e.g. WatchPaths -> FSEvents) -> Adopt + Hot-Upgrade
         let drifted_probe = OsProbeSnapshot {
             needs_upgrade: true,
-            ..standby_probe.clone()
+            ..running_with_history.clone()
         };
         let plan_upgrade = plan_reconciliation(
-            DaemonKind::BackupWatchPaths,
+            DaemonKind::BackupResident,
             None,
             true,
             &drifted_probe,
@@ -1110,33 +1270,29 @@ gui/501/dev.sweeper.gemini-notify = {
         assert!(plan_upgrade.should_run_intercept);
         assert_eq!(plan_upgrade.health, DaemonHealthState::UpgradeSyncing);
 
-        // 4. macOS BTM disabled -> DisabledByMacOsBtm alert (never fake healthy!)
+        // 5. macOS BTM disabled -> DisabledByMacOsBtm alert (never fake healthy!)
         let btm_probe = OsProbeSnapshot {
             btm_disabled: true,
             plist_exists: true,
             binary_valid: true,
             loaded: false,
-            pid: None,
-            last_exit_code: None,
-            needs_upgrade: false,
+            ..Default::default()
         };
         assert_eq!(
-            evaluate_health(DaemonKind::BackupWatchPaths, Some(true), &btm_probe),
+            evaluate_health(DaemonKind::BackupResident, Some(true), &btm_probe),
             DaemonHealthState::DisabledByMacOsBtm
         );
 
-        // 5. External removal when user_intent == Some(true) -> UnloadedOrTampered
+        // 6. External removal when user_intent == Some(true) -> UnloadedOrTampered
         let tampered_probe = OsProbeSnapshot {
             btm_disabled: false,
             plist_exists: false,
             binary_valid: false,
             loaded: false,
-            pid: None,
-            last_exit_code: None,
-            needs_upgrade: false,
+            ..Default::default()
         };
         assert!(matches!(
-            evaluate_health(DaemonKind::BackupWatchPaths, Some(true), &tampered_probe),
+            evaluate_health(DaemonKind::BackupResident, Some(true), &tampered_probe),
             DaemonHealthState::UnloadedOrTampered { .. }
         ));
     }

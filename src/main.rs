@@ -32,6 +32,10 @@ fn main() -> ExitCode {
 
     if let Some(first) = args.peek().and_then(|a| a.to_str()) {
         match first {
+            "--gemini-backup-watch" => {
+                args.next();
+                return run_gemini_backup_watch_cli(args);
+            }
             "--gemini-backup-run" => {
                 args.next();
                 return run_gemini_backup_cli(args, false);
@@ -82,7 +86,7 @@ fn main() -> ExitCode {
             Some("--include-global") => options.include_global = true,
             Some("-h" | "--help") => {
                 println!(
-                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。\n  sweeper --gemini-backup-run [--lock] [TASKS_DIR]\n      拦截 Gemini 任务备份目录（供 launchd 后台调用）。\n  sweeper --gemini-backup-restore [TASKS_DIR]\n      移除 0 字节占位文件，恢复 Gemini 默认备份行为。\n  sweeper --gemini-notify-watch [--config PATH] [-v]\n      通过 kqueue 监听 Gemini 日志并发送任务完成/授权提醒。"
+                    "Sweeper · 本地开发缓存清理工具\n\n  sweeper\n      打开桌面工作台，选择扫描文件夹\n  sweeper --scan [--workspace PATH] [--include-ai] [--include-global]\n      输出只读扫描报告。省略路径时扫描当前目录。\n  sweeper --gemini-backup-watch [--lock] [-v] [TASKS_DIR]\n      通过 FSEvents + kqueue 实时常驻监听并拦截 Gemini 任务备份目录（供 launchd 托管）。\n  sweeper --gemini-backup-run [--lock] [TASKS_DIR]\n      立即执行一次 Gemini 任务备份目录拦截。\n  sweeper --gemini-backup-restore [TASKS_DIR]\n      移除 0 字节占位文件，恢复 Gemini 默认备份行为。\n  sweeper --gemini-notify-watch [--config PATH] [-v]\n      通过 kqueue 监听 Gemini 日志并发送任务完成/授权提醒。"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -210,6 +214,31 @@ fn report_dev_caches(snapshot: &crate::model::ScanSnapshot) {
     }
 }
 
+fn run_gemini_backup_watch_cli(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let mut lock = false;
+    let mut verbose = false;
+    let mut tasks_dir = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("--lock") => lock = true,
+            Some("-v" | "--verbose") => verbose = true,
+            Some("-q" | "--quiet") => {}
+            _ => tasks_dir = Some(PathBuf::from(arg)),
+        }
+    }
+    let Some(dir) = tasks_dir.or_else(gemini_guard::backup::default_tasks_dir) else {
+        eprintln!("无法解析 ~/.gemini/tasks 路径");
+        return ExitCode::FAILURE;
+    };
+    match gemini_guard::backup_watch::watch_backup_loop(&dir, lock, verbose) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gemini-backup-watch error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_gemini_backup_cli(args: impl Iterator<Item = std::ffi::OsString>, restore: bool) -> ExitCode {
     let mut lock = false;
     let mut dry_run = false;
@@ -228,9 +257,6 @@ fn run_gemini_backup_cli(args: impl Iterator<Item = std::ffi::OsString>, restore
     let res = if restore {
         gemini_guard::backup::run_restore(&dir, dry_run).map(|s| s.failed == 0)
     } else {
-        if !dry_run {
-            gemini_guard::launchd::ensure_backup_watch_paths_current(lock, &dir);
-        }
         let whitelist = gemini_guard::backup::load_whitelist();
         gemini_guard::backup::run_intercept_with_whitelist(&dir, lock, dry_run, &whitelist, !dry_run)
             .map(|s| s.failed == 0)

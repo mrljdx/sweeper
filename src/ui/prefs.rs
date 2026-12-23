@@ -70,7 +70,7 @@ impl Default for UserPrefs {
             auto_scan_on_launch: true,
             launch_at_login: false,
             gemini_backup_intent: None,
-            gemini_backup_lock: false,
+            gemini_backup_lock: true,
             gemini_notify_intent: None,
             gemini_notify: GeminiNotifyConfig::default(),
             whitelisted_tasks: BTreeSet::new(),
@@ -591,8 +591,8 @@ impl SweeperApp {
                 pal.blue_tint,
                 login_title,
                 Some(lang.t(
-                    "登录 macOS 时自动弹出 Sweeper 界面。注：备份拦截与任务提醒由系统 launchd 独立后台常驻（空闲 0 MB），关闭主窗口或关闭此项均不影响后台守护。",
-                    "Show Sweeper window at macOS login. Background guards run independently via launchd (0 MB idle) even when this is off.",
+                    "登录 macOS 时自动弹出 Sweeper 界面。注：备份拦截与任务提醒由系统 launchd 独立后台常驻（空闲 0% CPU），关闭主窗口或关闭此项均不影响后台守护。",
+                    "Show Sweeper window at macOS login. Background guards run independently via launchd (0% idle CPU) even when this is off.",
                 )),
                 |ui| {
                     ui.switch(&mut self.prefs.launch_at_login, "")
