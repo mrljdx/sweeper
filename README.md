@@ -33,16 +33,33 @@ cargo build --release --locked
 ./target/release/sweeper
 ```
 
-To build a macOS app for Finder and the Dock, run the packaging script. It uses the bundled icon, builds the release binary, and signs the app locally with an ad hoc signature.
+### Package for macOS (`.app` and `.dmg`)
+
+`scripts/package-macos.sh` builds a `.app` bundle by default and **only creates a `.dmg` disk image when `--dmg` is passed** (note that `.app` and `.dmg` are written to different directories):
+
+| Command | Output path | Notes |
+| --- | --- | --- |
+| `bash scripts/package-macos.sh` | `target/release/Sweeper.app` | Default mode. Builds the release binary, embeds the icon, and applies a local ad hoc signature. |
+| `bash scripts/package-macos.sh --dmg` | `target/dist/Sweeper-<version>-macos-<arch>.dmg` | Builds a compressed ULMO DMG with drag-to-Applications layout for the current Mac architecture. |
+| `bash scripts/package-macos.sh --dmg --target <triple>` | `target/dist/Sweeper-<version>-macos-<arch>.dmg` | Cross-builds a DMG for `aarch64-apple-darwin` (`arm64`) or `x86_64-apple-darwin` (`x86_64`). `--target` requires `--dmg`. |
 
 ```sh
+# 1. Build a local .app bundle only (outputs to target/release/Sweeper.app)
 bash scripts/package-macos.sh
 open target/release/Sweeper.app
+
+# 2. Build a shareable .dmg disk image for the current Mac (outputs to target/dist/)
+bash scripts/package-macos.sh --dmg
+
+# 3. Cross-build .dmg images for both Apple silicon and Intel Macs
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash scripts/package-macos.sh --dmg --target aarch64-apple-darwin
+bash scripts/package-macos.sh --dmg --target x86_64-apple-darwin
 ```
 
-To create a compressed, shareable disk image for your Mac, run `bash scripts/package-macos.sh --dmg`. The script writes it to `target/dist/`. To build for a different Mac, install the Rust target with `rustup target add` and pass the same target triple to `--dmg --target` (either `aarch64-apple-darwin` or `x86_64-apple-darwin`).
+If `MACOS_SIGNING_IDENTITY` is set, the script signs with Developer ID (`--options runtime --timestamp`) instead of ad hoc signing; when `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER_ID` are also provided in `--dmg` mode, it automatically submits the DMG for Apple notarization and staples the ticket.
 
-The [release workflow](.github/workflows/release-macos.yml) builds both architectures. Pushing a version tag that matches the Cargo package version (for example, `v0.2.0`) publishes both disk images and their checksums to GitHub Releases. Running the workflow manually produces downloadable build artifacts.
+The [release workflow](.github/workflows/release-macos.yml) builds both architectures on `macos-26`. Pushing a version tag that matches the Cargo package version (for example, `v0.2.9`) publishes both disk images and their checksums to GitHub Releases. Running the workflow manually produces downloadable build artifacts.
 
 The macOS bundle targets macOS 13 or newer. On Linux, the GUI needs a graphical session and moving items to Trash requires `gio trash`. The project supplies a packaging script for macOS. Windows has no cleanup backend.
 

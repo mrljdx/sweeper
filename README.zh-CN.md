@@ -33,16 +33,33 @@ cargo build --release --locked
 ./target/release/sweeper
 ```
 
-如需在 macOS 上从访达或程序坞打开应用，可运行打包脚本。脚本会编译发布版本、装入仓库自带的图标，并为应用添加本机 ad hoc 签名。
+### macOS 打包（`.app` 与 `.dmg`）
+
+`scripts/package-macos.sh` 默认只构建 `.app` 应用包，**必须显式传入 `--dmg` 参数才会生成 `.dmg` 安装镜像**（注意两种模式的输出目录不同）：
+
+| 命令 | 输出路径 | 说明 |
+| --- | --- | --- |
+| `bash scripts/package-macos.sh` | `target/release/Sweeper.app` | 默认模式。编译发布版本、嵌入图标，并添加本机 ad hoc 签名。 |
+| `bash scripts/package-macos.sh --dmg` | `target/dist/Sweeper-<version>-macos-<arch>.dmg` | 为当前 Mac 架构生成带拖拽安装布局的 ULMO 压缩 DMG 镜像。 |
+| `bash scripts/package-macos.sh --dmg --target <triple>` | `target/dist/Sweeper-<version>-macos-<arch>.dmg` | 指定目标架构打包 DMG：`aarch64-apple-darwin`（`arm64`）或 `x86_64-apple-darwin`（`x86_64`）。`--target` 必须配合 `--dmg` 使用。 |
 
 ```sh
+# 1. 仅构建本机 .app 应用包（输出到 target/release/Sweeper.app）
 bash scripts/package-macos.sh
 open target/release/Sweeper.app
+
+# 2. 构建当前 Mac 架构的 .dmg 安装包（输出到 target/dist/）
+bash scripts/package-macos.sh --dmg
+
+# 3. 交叉构建 Apple 芯片与 Intel 双架构 .dmg 安装包
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash scripts/package-macos.sh --dmg --target aarch64-apple-darwin
+bash scripts/package-macos.sh --dmg --target x86_64-apple-darwin
 ```
 
-如需生成适用于当前 Mac 的压缩安装包，运行 `bash scripts/package-macos.sh --dmg`，产物位于 `target/dist/`。为另一种架构打包时，先用 `rustup target add` 安装对应目标，再用 `--dmg --target` 指定同一个目标。Apple 芯片对应 `aarch64-apple-darwin`，Intel 对应 `x86_64-apple-darwin`。
+若设置了环境变量 `MACOS_SIGNING_IDENTITY`，脚本会自动切换为 Developer ID 签名（`--options runtime --timestamp`）；在 `--dmg` 模式下同时提供 `APPLE_API_KEY_PATH`、`APPLE_API_KEY_ID` 和 `APPLE_API_ISSUER_ID` 时，还会自动完成 Apple 公证（notarization）与票据装订（staple）。
 
-[发布工作流](.github/workflows/release-macos.yml) 会构建两种架构。推送与 Cargo 包版本一致的标签（例如 `v0.2.0`）时，工作流会将两个 DMG 和校验清单发布到 GitHub Releases。也可手动运行工作流，下载构建产物。
+[发布工作流](.github/workflows/release-macos.yml) 会在 `macos-26` 上构建两种架构。推送与 Cargo 包版本一致的标签（例如 `v0.2.9`）时，工作流会将两个 DMG 和校验清单发布到 GitHub Releases。也可手动运行工作流，下载构建产物。
 
 macOS 应用包面向 macOS 13 及更高版本。Linux 桌面界面需要图形会话，移入回收站需要系统提供 `gio trash`。仓库提供 macOS 打包脚本。Windows 目前没有清理后端。
 
