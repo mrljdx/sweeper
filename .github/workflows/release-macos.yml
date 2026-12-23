@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner image (defaults to macos-15-intel to avoid arm64 runner congestion)
+        description: macOS runner image (defaults to macos-26 Apple Silicon for fast dual-arch builds)
         required: false
-        default: macos-15-intel
+        default: macos-26
         type: choice
         options:
-          - macos-15-intel
-          - macos-15
           - macos-26
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -61,7 +61,7 @@ jobs:
     name: Package macOS (arm64 + x86_64)
     needs: version
     environment: AppStore Connect
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: stable
