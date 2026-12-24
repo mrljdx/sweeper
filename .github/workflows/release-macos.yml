@@ -7,14 +7,30 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner image (defaults to macos-26 Apple Silicon for fast dual-arch builds)
+        description: Primary macOS runner image (defaults to macos-15 to avoid macos-latest queue congestion)
         required: false
-        default: macos-26
+        default: macos-15
         type: choice
         options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
+      fallback_runner:
+        description: Fallback macOS runner if the primary runner cannot be acquired ('auto' switches between macos-15 and macos-26)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
           - macos-26
           - macos-15
           - macos-15-intel
+          - none
+      publish_release:
+        description: Publish GitHub Release when triggered manually on a vX.Y.Z tag
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -31,12 +47,18 @@ jobs:
     outputs:
       version: ${{ steps.package.outputs.version }}
       commit: ${{ steps.package.outputs.commit }}
+      primary_runner: ${{ steps.package.outputs.primary_runner }}
+      fallback_runner: ${{ steps.package.outputs.fallback_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: package
         shell: bash
+        env:
+          INPUT_RUNNER: ${{ inputs.runner || '' }}
+          INPUT_FALLBACK_RUNNER: ${{ inputs.fallback_runner || 'auto' }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -49,106 +71,70 @@ jobs:
           core = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
           if not re.fullmatch(core + r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
               raise SystemExit("Invalid Cargo package version")
-          if os.environ["GITHUB_EVENT_NAME"] == "push":
-              if not re.fullmatch(core, version) or os.environ["GITHUB_REF_NAME"] != f"v{version}":
+
+          require_release_tag = (
+              os.environ["GITHUB_EVENT_NAME"] == "push"
+              or os.environ.get("INPUT_PUBLISH_RELEASE", "").lower() == "true"
+          )
+          if require_release_tag:
+              if (
+                  os.environ.get("GITHUB_REF_TYPE") != "tag"
+                  or not re.fullmatch(core, version)
+                  or os.environ["GITHUB_REF_NAME"] != f"v{version}"
+              ):
                   raise SystemExit("The release tag must be vX.Y.Z and match the Cargo package version")
+
+          primary = os.environ.get("INPUT_RUNNER", "").strip() or "macos-15"
+          fallback_input = os.environ.get("INPUT_FALLBACK_RUNNER", "").strip() or "auto"
+          if fallback_input == "none":
+              fallback = ""
+          elif fallback_input == "auto":
+              fallback = "macos-26" if primary == "macos-15" else "macos-15"
+          else:
+              fallback = "" if fallback_input == primary else fallback_input
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"version={version}", file=output)
+              print(f"primary_runner={primary}", file=output)
+              print(f"fallback_runner={fallback}", file=output)
           PY
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Package macOS (arm64 + x86_64)
+    name: Package macOS (primary)
     needs: version
-    environment: AppStore Connect
-    runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: stable
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.version.outputs.commit }}
-          persist-credentials: false
-      - name: Import signing certificate and notarization key
-        env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          for var in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGNING_IDENTITY APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
-            if [[ -z ${!var:-} ]]; then
-              echo "::error::Missing required secret $var in environment 'AppStore Connect'."
-              exit 1
-            fi
-          done
+    uses: ./.github/workflows/_package-macos.yml
+    with:
+      runner: ${{ needs.version.outputs.primary_runner }}
+      version: ${{ needs.version.outputs.version }}
+      commit: ${{ needs.version.outputs.commit }}
+      artifact_name: dmg-macos-primary
+    secrets: inherit
 
-          CERT_PATH="$RUNNER_TEMP/build-cert.p12"
-          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
-          KEYCHAIN_PATH="$RUNNER_TEMP/sweeper-signing.keychain-db"
-          KEYCHAIN_PASS="$(uuidgen)"
-
-          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
-          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
-          chmod 600 "$CERT_PATH" "$KEY_PATH"
-
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-
-          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
-          echo "SIGNING_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-      - name: Install Rust targets
-        run: |
-          set -euo pipefail
-          rustup toolchain install stable --profile minimal \
-            --target aarch64-apple-darwin \
-            --target x86_64-apple-darwin
-      - name: Run native tests
-        run: |
-          set -euo pipefail
-          native_target="$(rustc -vV | awk '$1 == "host:" {print $2}')"
-          cargo test --locked --target "$native_target"
-      - name: Build, sign, and notarize disk images
-        env:
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            arch=$([[ $target == aarch64-apple-darwin ]] && echo arm64 || echo x86_64)
-            dmg="Sweeper-$VERSION-macos-$arch.dmg"
-            bash scripts/package-macos.sh --dmg --target "$target"
-            hdiutil verify "target/dist/$dmg"
-          done
-      - name: Clean up signing credentials
-        if: always()
-        run: |
-          if [[ -n ${SIGNING_KEYCHAIN_PATH:-} && -f $SIGNING_KEYCHAIN_PATH ]]; then
-            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
-          fi
-          rm -f "$RUNNER_TEMP/build-cert.p12" "$RUNNER_TEMP/AuthKey.p8"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dmg-macos
-          path: target/dist/Sweeper-${{ needs.version.outputs.version }}-macos-*.dmg
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
+  build_fallback:
+    name: Package macOS (fallback)
+    needs: [version, build]
+    if: >-
+      ${{ always()
+      && needs.version.result == 'success'
+      && needs.version.outputs.fallback_runner != ''
+      && needs.build.result != 'success'
+      && needs.build.outputs.started != 'true' }}
+    uses: ./.github/workflows/_package-macos.yml
+    with:
+      runner: ${{ needs.version.outputs.fallback_runner }}
+      version: ${{ needs.version.outputs.version }}
+      commit: ${{ needs.version.outputs.commit }}
+      artifact_name: dmg-macos-fallback
+    secrets: inherit
 
   assemble:
     name: Verify distribution and checksums
-    needs: [version, build]
+    needs: [version, build, build_fallback]
+    if: >-
+      ${{ always()
+      && needs.version.result == 'success'
+      && (needs.build.result == 'success' || needs.build_fallback.result == 'success') }}
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -180,7 +166,9 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: >-
+      ${{ github.ref_type == 'tag'
+      && (github.event_name == 'push' || inputs.publish_release == true) }}
     needs: [version, assemble]
     runs-on: ubuntu-24.04
     permissions:
