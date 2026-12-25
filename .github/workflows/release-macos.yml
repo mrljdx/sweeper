@@ -166,10 +166,13 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: >-
-      ${{ github.ref_type == 'tag'
-      && (github.event_name == 'push' || inputs.publish_release == true) }}
     needs: [version, assemble]
+    if: >-
+      ${{ always()
+      && needs.version.result == 'success'
+      && needs.assemble.result == 'success'
+      && github.ref_type == 'tag'
+      && (github.event_name == 'push' || inputs.publish_release == true) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
