@@ -16,15 +16,15 @@ on:
           - macos-26
           - macos-15-intel
       fallback_runner:
-        description: Fallback macOS runner if the primary runner cannot be acquired ('auto' switches between macos-15 and macos-26)
+        description: Fallback macOS runner if the primary runner cannot be acquired ('auto' falls back from ARM64 to macos-15-intel, or from Intel to macos-15)
         required: false
         default: auto
         type: choice
         options:
           - auto
-          - macos-26
-          - macos-15
           - macos-15-intel
+          - macos-15
+          - macos-26
           - none
       publish_release:
         description: Publish GitHub Release when triggered manually on a vX.Y.Z tag
@@ -89,7 +89,7 @@ jobs:
           if fallback_input == "none":
               fallback = ""
           elif fallback_input == "auto":
-              fallback = "macos-26" if primary == "macos-15" else "macos-15"
+              fallback = "macos-15" if primary == "macos-15-intel" else "macos-15-intel"
           else:
               fallback = "" if fallback_input == primary else fallback_input
 
